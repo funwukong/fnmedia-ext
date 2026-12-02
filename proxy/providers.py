@@ -148,6 +148,7 @@ if features.DRPY:
                 DEFAULT_SOURCES.append(_d)
     except Exception:
         pass
+
 # <<< PRIVATE:DRPY
 # 源质量默认权重（越高越优先；未列出取 0）。基于国内直连可达性、直链率与片源质量
 # 的经验初值，用户可在管理页「片源质量」整体覆盖（存 config.source_priority）。

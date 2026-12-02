@@ -66,6 +66,7 @@ console.error = (...a) => process.stderr.write("[js-err] " + a.map(String).join(
 // globalThis，不受主线程 drpy-core-lite fetch polyfill 影响。
 const { syncRequest } = await import(path.join(HERE, "sync_http.mjs"));
 
+
 // ---------- 选择器 ----------
 const sel = await import(path.join(HERE, "selectors.mjs"));
 await sel.initSelectors();

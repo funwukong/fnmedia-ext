@@ -52,8 +52,26 @@ BEFORE_AFTER = [
 ]
 
 NEW_KW = ("理论", "三级", "两性", "擦边")
+
+# AI 成人短剧：单独收编为 ai_adult，先于通用“成人/伦理/短剧”判定
+AI_ADULT_CASES = [
+    ("AI成人短剧", "ai_adult"),
+    ("AI伦理", "ai_adult"),
+    ("AI成人", "ai_adult"),
+    ("AI成人动漫", "ai_adult"),
+    ("AI漫剧", "ai_comic"),   # 非成人 AI 漫剧不受影响
+    ("AI动漫", "ai_comic"),
+]
 NOT_ADDED_KW = ("限制级", "R18", "18禁", "激情", "性感", "美女", "诱惑",
                 "床戏", "大尺度", "黄片", "毛片")
+
+
+def test_ai_adult_category(monkeypatch):
+    """AI 成人短剧归 ai_adult；非成人 AI 仍走 ai_comic。"""
+    monkeypatch.setattr(catalog, "_welfare_on", lambda: True)
+    for name, want in AI_ADULT_CASES:
+        got = classify_source_class(name, adult_allowed=False)
+        assert got == want, f"{name!r}: want {want!r}, got {got!r}"
 
 
 def _welfare_on(monkeypatch):

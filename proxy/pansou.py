@@ -41,10 +41,13 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
+import os
 import re
 import threading
 import time
 import urllib.parse
+from pathlib import Path
 
 import httpx
 
@@ -1084,3 +1087,92 @@ async def _pansou_run(mg: str) -> None:
         if rec.get("state") != "ready":
             _pansou_cooldown(rec)
             rec["error"] = "网盘转存内部异常，稍后自动重试"
+
+
+# ------------------------------------------------------------------
+# 媒体映射持久化（移植上游 1.4.1）
+#
+# PanSou 虚拟手动线不在 store：其 media/video guid 是 ep_media_guid 哈希，
+# 既不带 line-item 前缀、也无法被 store.resolve_media_guid 反查。若不登记
+# 反查映射，重启后客户端缓存的网盘卡 mg 无法还原身份，play/play、
+# preset/main 会落通用占位/retry 环→无法播放。
+# 这里登记 mg/vg → (og, index)，并原子落盘 state/pansou_media.json。
+# lite 构建 _pansou_available() 恒 False，登记为空操作，绝不出现网盘线。
+_PANSOU_MEDIA_MAP: dict[str, tuple] = {}
+# 模块级常量，测试可 monkeypatch 到临时路径（与 ROUTE_STATE 同一隔离约定）。
+_PANSOU_MEDIA_STATE = Path(
+    os.environ.get("FNM_STATE_DIR")
+    or (Path(__file__).resolve().parent.parent / "state")
+) / "pansou_media.json"
+_PANSOU_MEDIA_LOCK = threading.Lock()
+_PANSOU_MEDIA_TIMER: threading.Timer | None = None
+
+
+def _pansou_flush_media_map() -> None:
+    global _PANSOU_MEDIA_TIMER
+    with _PANSOU_MEDIA_LOCK:
+        _PANSOU_MEDIA_TIMER = None
+        try:
+            _PANSOU_MEDIA_STATE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = _PANSOU_MEDIA_STATE.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"map": dict(_PANSOU_MEDIA_MAP)},
+                                      ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, _PANSOU_MEDIA_STATE)
+        except Exception:  # noqa: BLE001  落盘失败不影响本次播放
+            _log.debug("pansou media map flush failed", exc_info=True)
+
+
+def _pansou_schedule_media_save() -> None:
+    global _PANSOU_MEDIA_TIMER
+    with _PANSOU_MEDIA_LOCK:
+        if _PANSOU_MEDIA_TIMER is not None:
+            return
+        _PANSOU_MEDIA_TIMER = threading.Timer(2.0, _pansou_flush_media_map)
+        _PANSOU_MEDIA_TIMER.daemon = True
+        _PANSOU_MEDIA_TIMER.start()
+
+
+def _pansou_load_media_map() -> None:
+    try:
+        j = json.loads(_PANSOU_MEDIA_STATE.read_text(encoding="utf-8"))
+        rows = []
+        for mg, ref in (j.get("map") or {}).items():
+            if isinstance(ref, (list, tuple)) and len(ref) == 2:
+                rows.append((str(mg), (str(ref[0]), int(ref[1]))))
+        with _PANSOU_MEDIA_LOCK:
+            _PANSOU_MEDIA_MAP.update(rows)
+    except Exception:  # noqa: BLE001  无文件/损坏=空映射，首次渲染会重新登记
+        _log.debug("pansou media map load failed", exc_info=True)
+
+
+_pansou_load_media_map()
+
+
+def _pansou_register_media(og: str, index: int = 0) -> None:
+    try:
+        if not og or not _pansou_available():
+            return
+        from store import episode_guid, ep_media_guid, ep_video_guid
+        idx = int(index or 0)
+        eg = episode_guid(og, "", idx)
+        ref = (og, idx)
+        mg_key = ep_media_guid(eg, PANSOU_LINE)
+        vg_key = ep_video_guid(eg, PANSOU_LINE)
+        with _PANSOU_MEDIA_LOCK:
+            is_new = (_PANSOU_MEDIA_MAP.get(mg_key) != ref
+                      or _PANSOU_MEDIA_MAP.get(vg_key) != ref)
+            _PANSOU_MEDIA_MAP[mg_key] = ref
+            _PANSOU_MEDIA_MAP[vg_key] = ref
+        if is_new:
+            _pansou_schedule_media_save()
+    except Exception:  # noqa: BLE001  登记失败不得影响卡片/播放信息返回
+        _log.debug("pansou register media failed: og=%s", og, exc_info=True)
+
+
+def _pansou_media_ref(mg: str) -> tuple | None:
+    """mg/vg → (og, index)；未登记返回 None。供 play/play、选集、历史上报反查。"""
+    try:
+        return _PANSOU_MEDIA_MAP.get(mg or "")
+    except Exception:
+        _log.debug("pansou media ref failed: mg=%s", mg, exc_info=True)
+        return None

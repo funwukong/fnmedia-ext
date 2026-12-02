@@ -1071,6 +1071,28 @@ class Store:
         with self._lock:
             return self._titles.get(guid)
 
+    def search_titles(self, q: str, limit: int = 40) -> list[dict]:
+        """按片名子串在内存标题池里检索（O(标题数)，上限 4000 条）。
+
+        只读、零网络，用于原生搜索漏召回时的兜底（整词搜索只剩首字联想）。
+        返回 brief 引用，调用方不得原地修改；完全同名排最前，其次包含匹配。
+        """
+        needle = (q or "").strip().lower()
+        if not needle:
+            return []
+        limit = max(1, int(limit))
+        exact: list[dict] = []
+        partial: list[dict] = []
+        with self._lock:
+            for b in self._titles.values():
+                t = str(b.get("title") or "").lower()
+                if needle not in t:
+                    continue
+                (exact if t == needle else partial).append(b)
+                if len(exact) >= limit:
+                    break
+        return (exact + partial)[:limit]
+
     def find_title_with_line(self, title: str, line: str) -> Optional[str]:
         """同名标题常因不同搜索/聚合路径各存一条、且只挂部分线路。当播放页记录里
         没有用户所选线路时，按片名找到「包含该线路、线路最多」的另一条记录，返回其

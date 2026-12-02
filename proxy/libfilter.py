@@ -129,6 +129,7 @@ _MUSIC_WORDS = ("mv", "音乐", "演唱会", "音乐会", "音乐节", "音乐�
 _KNOWN_CATALOG_CATS = frozenset((
     "movie", "tv", "anime", "variety", "documentary", "uhd",
     "shortdrama", "overseas", "ai_comic", "ted", "adult", "jp_adult", "domestic", "europe_adult",
+    "ai_adult",
     "sports", "live", "kids", "opera", "music"))
 
 
@@ -215,13 +216,13 @@ def brief_lib_keys(brief: dict) -> set[str]:
                        "shortdrama", "overseas", "ai_comic", "ted"}
     if (not explicit_welfare and explicit_type_cat in normal_type_cats
             and route_cat in {
-            "adult", "jp_adult", "domestic", "europe_adult"}):
+            "adult", "jp_adult", "domestic", "europe_adult", "ai_adult"}):
         route_cat = explicit_type_cat
 
     cat = brief.get("catalog_cat") or ""
     if (not explicit_welfare and explicit_type_cat in normal_type_cats
             and cat in {
-            "adult", "jp_adult", "domestic", "europe_adult"}):
+            "adult", "jp_adult", "domestic", "europe_adult", "ai_adult"}):
         cat = explicit_type_cat
     scope = brief.get("catalog_scope") or ""
     source = brief.get("catalog_source") or ""

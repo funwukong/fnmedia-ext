@@ -907,10 +907,11 @@ def _virtual_lib_list() -> list[dict]:
 
 @admin_router.get("/v/api/ext/libs")
 async def ext_libs(request: Request):
-    from app import app, catalog_enabled, charts_enabled  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
+    from app import app, catalog_enabled, charts_enabled, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     return {"code": 0, "msg": "", "data": {
         "hot_enabled": charts_enabled(),
         "catalog_enabled": catalog_enabled(),
+        "catalog_subcat_enabled": bool(config.read("catalog_subcat_enabled", True)),
         "libs": _virtual_lib_list(),
         "placement": vlibsmod.lib_placement_default(),
         "anchor": vlibsmod.lib_anchor(),
@@ -1118,6 +1119,7 @@ async def ext_set_config(request: Request):
         "hot_library_enabled", "hot_library_title", "hot_limit",
         "hot_per_source", "hot_pages_per_source", "hot_refresh_interval",
         "catalog_library_enabled",
+        "catalog_subcat_enabled",
         "t4_library_enabled",
         "welfare_library_enabled",
         "prefer_quality_source",
@@ -1273,6 +1275,9 @@ async def ext_set_config(request: Request):
     if "catalog_library_enabled" in patch:
         patch["catalog_library_enabled"] = bool(
             patch["catalog_library_enabled"])
+    if "catalog_subcat_enabled" in patch:
+        patch["catalog_subcat_enabled"] = bool(
+            patch["catalog_subcat_enabled"])
     if "t4_library_enabled" in patch:
         patch["t4_library_enabled"] = bool(patch["t4_library_enabled"])
     if "welfare_library_enabled" in patch:

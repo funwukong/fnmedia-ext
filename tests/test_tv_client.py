@@ -37,4 +37,47 @@ def test_strict_card_whitelist_and_date():
            "release_date": "0", "can_play": True, "genres": ["动作"]}
     out = client.normalize_card(row, c)
     assert out["status"] == "1" and out["release_date"] == ""
-    assert "can_play" not in out and "genres" not in out
+    # 1.4.1 对齐：can_play/play_item_guid/play_error 是可播放判定必需字段，
+    # 必须保留；genres 等未知字段仍裁掉。
+    assert out["can_play"] is True
+    assert "genres" not in out
+
+
+def test_fn_tv_and_tvos_ua_detected_strict():
+    # Apple TV / FnTV：必须在 Alamofire/iOS 判定之前命中 TV，否则整库模型不匹配。
+    c = client.parse_user_agent(
+        "FnTV/1.5.5 (com.fn.tv; build:155017; tvOS 27.2.0) Alamofire/5.11.2")
+    assert c.kind == "tv" and c.is_tv and c.strict_card
+    c2 = client.parse_user_agent("1.0 (tvos; build:1) okhttp/4.9.0")
+    assert c2.kind == "tv" and c2.strict_card
+    c3 = client.parse_user_agent("FnTV/2.0 (fntv/2.0)")
+    assert c3.kind == "tv" and c3.strict_card
+
+
+def test_strict_card_keeps_play_trio_and_fills_defaults():
+    c = client.Client(kind=client.TV, is_tv=True, strict_card=True)
+    # 线路墙卡：三要素原样保留
+    row = {"guid": "fnmedia-line-item:abc", "type": "TV",
+           "can_play": 1, "play_item_guid": "fnmedia-line-item:abc",
+           "play_error": ""}
+    out = client.normalize_card(row, c)
+    assert out["can_play"] == 1
+    assert out["play_item_guid"] == "fnmedia-line-item:abc"
+    assert out["play_error"] == ""
+    # 缺失时补默认：play_error=""；can_play 按 play_item_guid 推导或 None
+    out2 = client.normalize_card({"guid": "g1", "type": "Movie"}, c)
+    assert out2["play_error"] == ""
+    assert "can_play" in out2 and out2["can_play"] is None
+    out3 = client.normalize_card(
+        {"guid": "g2", "play_item_guid": "p2"}, c)
+    assert out3["can_play"] == 1
+
+
+def test_strict_card_keeps_posters_backdrops():
+    # 播放历史按横幅排版：backdrops/posters 必须保留，否则历史卡只剩竖幅。
+    c = client.Client(kind=client.TV, is_tv=True, strict_card=True)
+    out = client.normalize_card({
+        "guid": "g1", "poster": "/p.jpg",
+        "posters": "/p.jpg", "backdrops": "/b.jpg"}, c)
+    assert out["posters"] == "/p.jpg"
+    assert out["backdrops"] == "/b.jpg"

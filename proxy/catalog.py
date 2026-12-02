@@ -13,6 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import re
+import tempfile
 import threading
 import time
 from typing import Any
@@ -63,6 +66,10 @@ CLASS_REFRESH = 6 * 3600
 PAGE_TTL = 10 * 60
 ROUTE_STATE = Path(__file__).resolve().parent.parent / "state" / "catalog_routes.json"
 ROUTE_STATE_TTL = 6 * 3600
+# 密集缓冲快照路径：默认 state/catalog_dense.json；FNM_STATE_DIR 可重定向
+# （测试用临时目录隔离，绝不读写真实 state/）。_dense_path() 每次读 env，
+# 便于测试用 mock.patch.dict 覆盖。
+DENSE_STATE = Path(__file__).resolve().parent.parent / "state" / "catalog_dense.json"
 CATALOG_SCHEMA_VERSION = 3
 # 空页（多为慢源抖动超时）只短缓存，避免该页被长时间冻结
 EMPTY_TTL = 15
@@ -100,6 +107,7 @@ CATALOG_GUIDS = {
     "jp_adult": "1da6f6024e13cd963384ca32151a9a68",
     "domestic": "89fc9a5d4d3253ccab527b5808c8d8c4",
     "europe_adult": "92f724d4d361966cf617f201fec0e76d",
+    "ai_adult": "87fb57b7264f44867010a19fac71d9e4",
     "sports": "9b93ebd34f12099811bcb2e700825169",
     "live": "465e85f3a6cb1a4ce5d4e397de29384b",
     "kids": "cd91e59c8f342225b8741f18d70a26be",
@@ -130,6 +138,81 @@ CATALOG_CATEGORIES = [(cat, title, mdb)
 # 跨源聚合的“海量四库”使用的保留作用域 id；单源独立库作用域为其 source id。
 AGG_SCOPE = "__agg__"
 CATS = [c for c, _, _ in CATALOG_CATEGORIES]
+
+# ---------------------------------------------------------------- 二级分类
+# 二级库卡：一级库卡（海量电影/海量剧集…）下再按资源站的叶子分类名分出
+# “动作片 / 爱情片 / 国产剧 / 美剧 …”。子类不落盘、不额外联网：它只是
+# 把已加载的分类表（_classes）里同一大类的叶子按名字归并，再复用既有的
+# 分页/去重/缓存链（_load_page/get_page/get_window）。
+#
+# 虚拟分类键 = "大类" + SUBCAT_SEP + "子类名"。它只作为 _scope_key 的
+# 一部分参与内存缓存（页缓存/dense/去重集合），不会写进 catalog_routes.json，
+# 也不影响既有大类的任何键。
+SUBCAT_SEP = "\x1f"
+# 子类名的常用排序（命中即优先，未命中的按覆盖源数排）。只影响展示顺序，
+# 不参与判定——真正的收录仍由 classify() 决定。
+# 父类/泛称，不能当二级分类卡（源站分类表里常有这些“大而全”的入口）。
+_GENERIC_GENRES = frozenset({
+    "电影", "电视剧", "剧集", "连续剧", "动漫", "动画", "综艺", "纪录片",
+    "影片", "其他", "其它", "全部", "最新", "推荐", "热播", "高清",
+})
+_GENRE_ORDER = (
+    "动作", "爱情", "搞笑", "喜剧", "剧情", "科幻", "恐怖", "悬疑", "犯罪",
+    "战争", "奇幻", "冒险", "灾难", "惊悚", "武侠", "古装", "历史", "家庭",
+    "西部", "传记", "歌舞", "运动", "动画", "动漫", "纪录", "真人秀",
+    "脱口秀", "访谈", "选秀", "国产", "大陆", "港台", "香港", "台湾",
+    "美剧", "韩剧", "日剧", "泰剧", "海外", "欧美", "日本", "韩国", "短剧",
+)
+
+
+# 跨源细分类同义归并（保守）：不同资源站对同一子类叫法不同，不归一会在一级
+# 目录里碎成多张卡（动作 / 动作片、美剧 / 美国剧、港剧 / 香港剧 …）。只合并
+# 明确同义者，其余保留原名；展示名仍取源站原名，命中同义表时用规范名。
+_FINE_SYNONYMS = {
+    "微短剧": "短剧", "网剧": "短剧",
+    "国产电视剧": "国产剧", "内地剧": "国产剧", "大陆剧": "国产剧",
+    "美剧": "欧美剧", "美国剧": "欧美剧", "欧美电视剧": "欧美剧",
+    "韩剧": "韩国剧", "韩国电视剧": "韩国剧",
+    "日剧": "日本剧", "日本电视剧": "日本剧",
+    "港剧": "香港剧", "台剧": "台湾剧",
+    "记录片": "纪录片", "记录": "纪录片", "纪实": "纪录片",
+}
+# 去掉“片”后缀会造出残缺词的名字，保持原样（纪录片≠纪录）。
+_KEEP_PIAN = frozenset({"纪录片", "记录片", "纪实片", "故事片", "戏曲片",
+                        "专题片", "宣传片", "科教片"})
+_GENRE_WORDS = frozenset(_GENRE_ORDER)
+
+
+def _split_subcat(cat: str) -> tuple[str, str]:
+    """虚拟分类键 → (大类, 子类名)；普通分类返回 (cat, "")。"""
+    if isinstance(cat, str) and SUBCAT_SEP in cat:
+        base, genre = cat.split(SUBCAT_SEP, 1)
+        return base, genre
+    return cat, ""
+
+
+def _genre_key(name: str) -> str:
+    """子类名归一化：去空白/括号/标点与画质后缀，用于跨源合并同名子类。
+
+    只用于内存里的归并键，不改变展示名（展示名取各源首次出现的原名）。
+    """
+    n = (name or "").strip().lower()
+    if not n:
+        return ""
+    n = re.sub(r"[\s()（）\[\]【】{}·・:：,，.。!！?？'’\"\-—_/]+", "", n)
+    # 去掉表情/装饰符号（“🎞海量电影”这类库名归一后仍要能和“电影”区分）
+    n = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", n)
+    for suf in ("高清", "超清", "蓝光", "hd", "bd", "ts", "tc"):
+        if n.endswith(suf) and len(n) > len(suf) + 1:
+            n = n[:-len(suf)]
+            break
+    n = _FINE_SYNONYMS.get(n, n)
+    # 「动作片/爱情片/剧情片」并入「动作/爱情/剧情」：只在去掉“片”后仍是已知
+    # 类型词时归并，既不产生“动作”“动作片”两张卡，也不会把纪录片变成纪录。
+    if n not in _KEEP_PIAN and n.endswith("片") and len(n) > 1 \
+            and (n[:-1] in _GENRE_WORDS or n[:-1] in _GENERIC_GENRES):
+        n = n[:-1]
+    return n
 
 
 def visible_categories(*, welfare: bool | None = None) -> list[tuple[str, str, str]]:
@@ -185,6 +268,10 @@ _OVERSEAS_KW = ("海外剧", "美剧", "英剧", "韩剧", "日剧", "泰剧",
 # 遇它返回 None，靠 classify_source_class() 的成人段捞回。
 _ADULT_KW = ("福利", "伦理", "情色", "午夜", "写真", "里番", "成人",
              "理论", "三级", "两性", "擦边")
+# AI 成人 / AI 短剧（成人向）：单独收编为 ai_adult 福利分类，先于 _ADULT_KW
+# 判定（否则“AI成人”会被“成人”收进 adult 伦理片库）。仅命中 AI + 成人/短剧/
+# 擦边等成人词的类别归此，纯“AI漫剧/AI动漫”仍走 ai_comic。
+_AI_ADULT_KW = ("ai成人", "ai伦理", "ai短剧", "ai色情", "ai福利", "ai擦边")
 _JP_ADULT_KW = ("日本无码", "日本有码", "中字无码", "中字有码",
                 "JAV视频", "JAV视频中字", "JAV自拍", "有码字幕", "视频一区",
                 "视频二区", "视频三区", "视频四区", "留学生", "素人搭讪", "女优明星",
@@ -233,7 +320,8 @@ ADULT_CAT = "adult"
 JP_ADULT_CAT = "jp_adult"
 DOMESTIC_CAT = "domestic"
 EUROPE_ADULT_CAT = "europe_adult"
-WELFARE_CATS = (ADULT_CAT, JP_ADULT_CAT, DOMESTIC_CAT, EUROPE_ADULT_CAT)
+AI_ADULT_CAT = "ai_adult"
+WELFARE_CATS = (ADULT_CAT, JP_ADULT_CAT, DOMESTIC_CAT, EUROPE_ADULT_CAT, AI_ADULT_CAT)
 
 try:
     import features
@@ -278,6 +366,8 @@ def catalog_title(cat: str) -> str:
         return "🔞国产系列"
     if cat == EUROPE_ADULT_CAT:
         return "🔞欧美专区"
+    if cat == AI_ADULT_CAT:
+        return "🤖AI成人短剧"
     for c, title, _ in CATALOG_CATEGORIES:
         if c == cat:
             return title
@@ -373,6 +463,9 @@ def classify_source_class(name: str, adult_allowed: bool) -> str | None:
     # _ADULT_KW 的第二段永远看不到它们。福利开关开时先认成人词，再走
     # 常规分类；开关关时本段不生效，常规路由与改前完全一致。
     if _welfare_on():
+        _nl = n.lower()  # AI 词大小写变体统一匹配
+        if any(k in _nl for k in _AI_ADULT_KW):
+            return AI_ADULT_CAT
         if any(k in n for k in _JP_ADULT_KW):
             return JP_ADULT_CAT
         if any(k in n for k in _EUROPE_ADULT_KW):
@@ -523,6 +616,11 @@ class Catalog:
         self._route_state_signature: str | None = None
         self._route_state_sequence = 0
         self._route_state_lock = threading.Lock()
+        # (scope, cat, 子类归一化名) -> 该子类在源站的实际页数（首次翻页后回填，
+        # 供 total() 给出可滚动的真实上界；未回填前按 MAX_PAGES 兜底）。
+        self._subcat_pc: dict[tuple[str, str, str], int] = {}
+        # 快照加载必须在全部缓冲字典初始化之后。
+        self._load_dense()
 
     # 移植上游 v0.2.54（缓存管理）：清空海量库分类路由/分页/聚合缓冲
     # （管理页一键清缓存），下次浏览海量库时重新探测分类并深翻。
@@ -540,6 +638,7 @@ class Catalog:
             self._scanned_page.clear()
             self._dense_count.clear()
             self._fallbacks.clear()
+            self._subcat_pc.clear()
             self._standalone_cache.clear()
             for task in self._standalone_warm_tasks.values():
                 task.cancel()
@@ -561,6 +660,12 @@ class Catalog:
                 pass
             except OSError:
                 _log.debug("catalog route state remove failed", exc_info=True)
+        try:
+            self._dense_path_obj().unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            _log.debug("catalog dense state remove failed", exc_info=True)
 
     @staticmethod
     def _scope_key(scope: str, cat: str) -> str:
@@ -882,6 +987,8 @@ class Catalog:
                 valid_keys = set(new_routes.keys())
                 self._routes = new_routes
                 self._route_state_signature = self._route_signature(sources)
+                # 路由换代：子类页数是按旧路由探出来的，一并作废，下次翻页重填。
+                self._subcat_pc.clear()
                 for d in (self._seen_guids, self._dense, self._scanned_page):
                     for k in list(d.keys()):
                         if k not in valid_keys:
@@ -1011,7 +1118,89 @@ class Catalog:
         with self._lock:
             return list(self._routes.get(self._scope_key(scope, "movie")) or [])
 
+    def subgenres(self, cat: str, scope: str = AGG_SCOPE,
+                  limit: int = 12) -> list[str]:
+        """某大类下的二级子类名（各源分类表叶子按名字归并），供二级库卡。
+
+        纯本地、零网络：只读已加载的分类表 ``_classes``。名字按“覆盖源数”
+        降序、再按 _GENRE_ORDER 的常用顺序排，最多 limit 个。没有子类
+        （如派生 4K 库）返回 []，调用方据此不注入二级卡片。
+        """
+        base, _genre = _split_subcat(cat)
+        with self._lock:
+            sids = (list(self._classes.keys()) if scope == AGG_SCOPE
+                    else [scope])
+            counts: dict[str, int] = {}
+            names: dict[str, str] = {}
+            for sid in sids:
+                seen: set[str] = set()
+                for cl in self._classes.get(sid) or []:
+                    if cl.get("cat") != base:
+                        continue
+                    name = str(cl.get("type_name") or "").strip()
+                    gk = _genre_key(name)
+                    if not name or not gk or gk in seen:
+                        continue
+                    seen.add(gk)
+                    counts[gk] = counts.get(gk, 0) + 1
+                    # 展示名一律用源站原名（动作片/美剧保留源站叫法），
+                    # 同义表只用于归并键，不改用户看到的卡名。
+                    names.setdefault(gk, name)
+        # 只保留“像子类”的名字：2~6 字，且不是大类自身的名字/别名。
+        skip = {_genre_key(catalog_title(base)), _genre_key(base)} | _GENERIC_GENRES
+        items = [(gk, nm) for gk, nm in names.items()
+                 if 2 <= len(gk) <= 6 and gk not in skip]
+        if not items:
+            return []
+
+        def _rank(item: tuple[str, str]) -> tuple[int, int, str]:
+            gk = item[0]
+            pos = next((i for i, k in enumerate(_GENRE_ORDER) if k in gk),
+                       len(_GENRE_ORDER))
+            return (pos, -counts.get(gk, 0), gk)
+
+        items.sort(key=_rank)
+        return [nm for _gk, nm in items[:max(1, int(limit))]]
+
+    def _subcat_routes(self, scope: str, cat: str, genre: str) -> list[dict]:
+        """子类路由：从分类表叶子直接构造，聚合作用域每源取一条。
+
+        不走 ``_routes``（那里每个 (源,大类) 只留探测到的代表叶子），
+        否则大部分子类会“查无路由”。页数优先用探测结果，未知按 0，
+        由 _load_page 首次抓取时回填（见 _subcat_pc）。
+        """
+        gk = _genre_key(genre)
+        if not gk:
+            return []
+        out: list[dict] = []
+        with self._lock:
+            sids = (list(self._classes.keys()) if scope == AGG_SCOPE
+                    else [scope])
+            probed: dict[tuple[str, str], int] = {}
+            for r in self._routes.get(self._scope_key(scope, cat)) or []:
+                probed[(str(r.get("source_id")), str(r.get("type_id")))] = \
+                    int(r.get("pagecount") or 0)
+            for sid in sids:
+                best = None
+                for cl in self._classes.get(sid) or []:
+                    if cl.get("cat") != cat:
+                        continue
+                    if _genre_key(str(cl.get("type_name") or "")) != gk:
+                        continue
+                    pc = probed.get((sid, str(cl.get("type_id"))), 0)
+                    if best is None or pc > best["pagecount"]:
+                        best = {"source_id": sid, "type_id": cl["type_id"],
+                                "type_name": cl["type_name"],
+                                "pagecount": pc}
+                if best is not None:
+                    out.append(best)
+        out.sort(key=lambda r: -int(r.get("pagecount") or 0))
+        return out
+
     def available(self, cat: str, scope: str = AGG_SCOPE) -> bool:
+        base, genre = _split_subcat(cat)
+        if genre:
+            return bool(self._subcat_routes(scope, base, genre))
         with self._lock:
             if self._routes.get(self._scope_key(scope, cat)):
                 return True
@@ -1044,13 +1233,33 @@ class Catalog:
         return None
 
     def pagecount(self, cat: str, scope: str = AGG_SCOPE) -> int:
+        base, genre = _split_subcat(cat)
+        if genre:
+            gk = _genre_key(genre)
+            with self._lock:
+                pc = int(self._subcat_pc.get((scope, base, gk)) or 0)
+            if pc:
+                return min(pc, MAX_PAGES)
+            # 还没翻过该子类：先按 MAX_PAGES 让 _extend_dense 有上界可翻，
+            # 首次抓取成功后 _load_page 回填真实页数，total() 随之收紧。
+            return MAX_PAGES
         with self._lock:
             routes = self._routes.get(self._scope_key(scope, cat)) or []
+            uhd_fallback = False
             if not routes and cat == "uhd":
                 routes = self._routes.get(self._scope_key(scope, "movie")) or []
+                uhd_fallback = True
             if not routes:
                 return 0
-            return min(int(routes[0].get("pagecount") or 0), MAX_PAGES)
+            pc = int(routes[0].get("pagecount") or 0)
+            if uhd_fallback:
+                # 4K 是借电影页过滤的派生库：真 4K 在整库里很稀疏，逐页翻到
+                # movie 的 pagecount（常见 250）会长时间拉爆，网页版打开即
+                # 超时断连（HTTP 000 →「网络异常」）。只在电影前几页里捞 4K，
+                # 封顶 30 页；首屏 22 条足够，用户滚动时已入 dense 的可复用，
+                # 不重复请求。有 uhd 专用路由的站仍按真实 pagecount。
+                pc = min(pc, 30)
+            return min(pc, MAX_PAGES)
 
     def dense_count(self, cat: str, scope: str = AGG_SCOPE) -> int:
         """已实际找到并去重的条目数（密集列表长度）。"""
@@ -1082,6 +1291,12 @@ class Catalog:
         # 例外：4K 没有原生路由时是派生库，电影页数 × 20 是虚数——源备注里
         # 没有 4K 信号时库是空的，却报几十条，前端会一直翻空页转圈；
         # 只报实际找到的数，没找到就是 0。
+        base, genre = _split_subcat(cat)
+        if genre:
+            # 子类页数未知时按 MAX_PAGES 给上界（与单源未探测叶子同策略），
+            # 首次翻页后收紧为真实页数；不按 dense_count 报，否则前端会
+            # 认为只有一页而停止滚动。
+            return self.pagecount(cat, scope) * PAGE_SIZE
         if cat == "uhd" and not self._routes.get(self._scope_key(scope, cat)):
             return self.dense_count(cat, scope)
         return self.pagecount(cat, scope) * PAGE_SIZE
@@ -1160,6 +1375,51 @@ class Catalog:
             added += 1
         return added
 
+    # -------------------------------------------------- 密集缓冲快照
+    def _dense_path_obj(self) -> Path:
+        env = os.environ.get("FNM_STATE_DIR")
+        if env:
+            return Path(env) / "catalog_dense.json"
+        return DENSE_STATE
+
+    def _dense_path(self) -> str:
+        return str(self._dense_path_obj())
+
+    def _save_dense(self) -> None:
+        """密集缓冲快照（每类前44条）：冷重启首窗秒回，不必等跨源翻页。"""
+        try:
+            with self._lock:
+                snap = {k: v[:44] for k, v in list(self._dense.items())[:80] if v}
+                cur = dict(self._scanned_page)
+            path = self._dense_path_obj()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"dense": snap, "scanned": cur}, f, ensure_ascii=False)
+            os.replace(tmp, path)
+        except Exception:
+            _log.debug("catalog dense save failed", exc_info=True)
+
+    def _load_dense(self) -> None:
+        try:
+            with open(self._dense_path(), encoding="utf-8") as f:
+                data = json.load(f)
+            dense = data.get("dense") or {}
+            scanned = data.get("scanned") or {}
+            for k, v in dense.items():
+                if not isinstance(v, list) or not v:
+                    continue
+                self._dense[k] = v
+                self._dense_count[k] = len(v)
+                self._seen_guids[k] = {b.get("guid") for b in v
+                                       if isinstance(b, dict) and b.get("guid")}
+                try:
+                    self._scanned_page[k] = int(scanned.get(k) or 1)
+                except (TypeError, ValueError):
+                    self._scanned_page[k] = 1
+        except Exception:
+            _log.debug("catalog dense load failed", exc_info=True)
+
     # -------------------------------------------------- 页级抓取
     async def _extend_dense(self, scope: str, cat: str, need_count: int) -> int:
         """顺序翻页直到去重后的累计条目数达到 need_count（或翻到该源末页）。
@@ -1206,6 +1466,10 @@ class Catalog:
                 break
         self._dense_count[sk] = len(dense)
         self._enforce_dense_limits_locked(keep_sk=sk)
+        try:
+            asyncio.get_event_loop().call_later(2.0, self._save_dense)
+        except Exception:
+            _log.debug("catalog dense save schedule failed", exc_info=True)
         return len(dense)
 
     async def get_window(self, cat: str, offset: int, limit: int,
@@ -1365,12 +1629,18 @@ class Catalog:
     async def _load_page(self, scope: str, cat: str, page: int) -> list[dict]:
         from store import store
         generation = self._cache_generation
-        with self._lock:
-            routes = list(self._routes.get(self._scope_key(scope, cat)) or [])
-        if not routes and cat == "uhd":
-            # 源没有“4K”分类名：借电影分类翻页，片名画质信号过滤在
-            # _briefs_from_vods 里做（cat 仍是 uhd，只留真 4K）。
-            routes = self._uhd_fallback_routes(scope)
+        # 虚拟分类键（大类 + 子类）只影响路由选择与缓存键；下面的分类语义
+        # （4K 画质过滤、catalog_cat 落库）一律用 base_cat。
+        base_cat, genre = _split_subcat(cat)
+        if genre:
+            routes = self._subcat_routes(scope, base_cat, genre)
+        else:
+            with self._lock:
+                routes = list(self._routes.get(self._scope_key(scope, cat)) or [])
+            if not routes and base_cat == "uhd":
+                # 源没有“4K”分类名：借电影分类翻页，片名画质信号过滤在
+                # _briefs_from_vods 里做（cat 仍是 uhd，只留真 4K）。
+                routes = self._uhd_fallback_routes(scope)
         if scope == AGG_SCOPE:
             routes = routes[:4]
         if not routes:
@@ -1388,7 +1658,7 @@ class Catalog:
                 return None
             if not vods:
                 return None
-            return source, route, vods
+            return source, route, vods, int(pc or 0)
 
         # 单源独立库：把该类下全部叶子的同一页并发抓取后“合并去重”，
         # 而不是竞速只取一个——慢/不稳的私有源单页常超时，合并所有叶子
@@ -1416,8 +1686,8 @@ class Catalog:
                 for res in results:
                     if not isinstance(res, tuple):
                         continue
-                    source, route, vods = res
-                    for b in self._briefs_from_vods(vods, source, route, scope, cat):
+                    source, route, vods, _pc = res
+                    for b in self._briefs_from_vods(vods, source, route, scope, base_cat):
                         g = b.get("guid")
                         if g and g not in seen_g:
                             seen_g.add(g)
@@ -1441,8 +1711,12 @@ class Catalog:
                     return []
                 if not got:
                     continue
-                source, _route, vods = got
-                briefs = self._briefs_from_vods(vods, source, route, scope, cat)
+                source, _route, vods, _pc = got
+                if genre and _pc:
+                    # 回填子类真实页数：total() 立刻从 MAX_PAGES 收紧到源站
+                    # 实际页数，前端不会对着空页无限滚动。
+                    self._subcat_pc[(scope, base_cat, _genre_key(genre))] = _pc
+                briefs = self._briefs_from_vods(vods, source, route, scope, base_cat)
                 if briefs:
                     return store.remember_merged(briefs)
         return []

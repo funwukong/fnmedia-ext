@@ -126,14 +126,17 @@ class GapsPlayTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(appmod, "_aggregate_briefs",
                           return_value=[]) as agg:
             await appmod.online_search("测试片", self.client)
-        agg.assert_awaited_once()
-        self.assertIs(agg.call_args.kwargs.get("fast_only"), True)
+        # 首轮必须是快源；v1.2.13 起快源零命中时会在剩余预算内补一轮慢源
+        # （exclude_fast=True），这里一并锁定，避免补搜退化成“再查一遍快源”。
+        self.assertIs(agg.call_args_list[0].kwargs.get("fast_only"), True)
+        for call in agg.call_args_list[1:]:
+            self.assertIs(call.kwargs.get("fast_only"), False)
+            self.assertIs(call.kwargs.get("exclude_fast"), True)
         # fast_only 与全量走不同缓存键，互不串味
         with patch.object(appmod, "_aggregate_briefs",
                           return_value=[]) as agg2:
             await appmod.online_search("测试片", self.client, fast_only=False)
-        agg2.assert_awaited_once()
-        self.assertIs(agg2.call_args.kwargs.get("fast_only"), False)
+        self.assertIs(agg2.call_args_list[0].kwargs.get("fast_only"), False)
 
     async def test_agg_cache_refresh_bypasses(self):
         with patch.object(providers, "search_all",

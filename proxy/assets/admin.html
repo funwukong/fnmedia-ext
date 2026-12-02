@@ -565,6 +565,11 @@ html[data-hide-score] .qbadge{font-size:10px}
           <span>在飞牛影视媒体库显示海量四库
             <span class="sub">🎞海量电影 · 📺海量剧集 · 🌸海量动漫 · 🎤海量综艺（独立开关，不影响热门四库）</span></span>
         </label>
+        <label class="switch-row">
+          <input type="checkbox" id="catSubEnabled"/>
+          <span>库内显示二级分类卡
+            <span class="sub">进入海量库先看到「动作片 / 爱情片 / 国产剧 / 美剧…」分类卡，点进去是对应子类的海报墙；子类取自资源站分类表，不额外建库。</span></span>
+        </label>
         <div class="btn-row">
           <button class="primary small" onclick="saveCatCfg()">保存海量设置</button>
         </div>
@@ -836,6 +841,7 @@ html[data-hide-score] .qbadge{font-size:10px}
         <div id="drpyMgmt"><div class="muted sm">导入后自动显示。</div></div>
       </div>
       <!-- <<< PRIVATE:DRPY -->
+
 
     </section>
 
@@ -1755,6 +1761,7 @@ async function loadLibs(){
     LIBANCHOR=(r.data&&r.data.anchor)||"";
     LIBORDER=(r.data&&r.data.order)||[];
     if($("catEnabled"))$("catEnabled").checked=!!(r.data&&r.data.catalog_enabled);
+    if($("catSubEnabled"))$("catSubEnabled").checked=!!(r.data&&r.data.catalog_subcat_enabled);
   }catch(e){LIBS=[];}
   await loadAccounts();
   await loadLocalLibs();
@@ -1895,6 +1902,7 @@ function renderLibrary(){
   if(!STATUS)return;
   $("hotEnabled").checked=CFG.hot_library_enabled!==false;
   if($("catEnabled"))$("catEnabled").checked=CFG.catalog_library_enabled!==false;
+  if($("catSubEnabled"))$("catSubEnabled").checked=CFG.catalog_subcat_enabled!==false;
   if($("welfareEnabled"))$("welfareEnabled").checked=CFG.welfare_library_enabled===true;
   if($("t4Enabled"))$("t4Enabled").checked=CFG.t4_library_enabled!==false;
   if($("t4Libs"))$("t4Libs").innerHTML=LIBS.filter(x=>x.group==="t4").map(L=>libCardHtml(L,"📡")).join("");
@@ -1930,7 +1938,8 @@ async function saveHotCfg(){
   if(r.code===0){Object.assign(CFG,body);toast("热门设置已保存");await loadLibs();renderLibrary();}else toast(r.msg||"保存失败","fail");
 }
 async function saveCatCfg(){
-  const body={catalog_library_enabled:$("catEnabled").checked};
+  const body={catalog_library_enabled:$("catEnabled").checked,
+    catalog_subcat_enabled:$("catSubEnabled")?$("catSubEnabled").checked:true};
   const r=await jpost("/v/api/ext/config",body);
   if(r.code===0){Object.assign(CFG,body);toast("海量四库设置已保存");await loadLibs();renderLibrary();}
   else toast(r.msg||"保存失败","fail");

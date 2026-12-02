@@ -26,7 +26,7 @@ BASELINE_ROUTES = [
     (('GET',), '/v/api/v1/mediadb/list'),
     (('GET',), '/v/api/v1/mdb/{guid}'),
     (('GET',), '/v/api/v1/mediadb/sum'),
-    (('POST',), '/v/api/v1/item/list'),
+    (('GET', 'POST'), '/v/api/v1/item/list'),
     (('GET',), '/v/api/v1/search/list'),
     (('GET', 'HEAD'), '/v/media/online/{mg}/t4'),
     (('GET', 'HEAD'), '/v/media/t4-resource/{token}'),
@@ -186,6 +186,8 @@ BASELINE_ROUTES = [
     (('GET', 'HEAD'), '/v/api/ext/pan/play'),
     (('GET', 'HEAD'), '/v/api/ext/pan/uc/play'),
     (('GET', 'HEAD'), '/v/api/ext/pan/ali/play'),
+    # 1.4.1 借鉴项 1：Web 首页 per-lib user/getData（虚拟库本地回 code0）
+    (('POST',), '/v/api/v1/user/getData'),
     (('DELETE', 'GET', 'HEAD', 'OPTIONS', 'PATCH', 'POST', 'PUT'), '/{full_path:path}'),
 ]
 
