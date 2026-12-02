@@ -9,78 +9,10 @@
   与分页 query，避免虚拟库请求透传到官方后端后出现「网络异常」。
 - TV/App 原 POST 路径行为不变。
 - 本地完整版本另含插件订阅扩展；公开源码与发布包不包含该本地扩展实现。
-- .idjplugin订阅请参考i短剧](https://github.com/my-name-is-alan/iDuanJu)，也可自行导入。
+- .idjplugin订阅，请参考i短剧](https://github.com/my-name-is-alan/iDuanJu)。
 
 ## v1.2.23 — 修复电脑 Web 访问海量库异常（GET item/list 接管）
-
-> TV 版与飞牛手机 App 使用 POST JSON 请求，原路径正常；电脑 Web 使用 GET
-> query 请求。原先 `/v/api/v1/item/list` 只注册 POST，Web 的 GET 被透传到
-> 官方后端，虚拟库 guid 被判为不存在/invalid sign，前端统一显示「网络异常」。
-
-### 修复
-
-- `/v/api/v1/item/list` 同时接管 `GET` 与 `POST`；
-- GET 支持 `ancestor_guid`、`parent_guid`、`parent`、`guid` 以及分页 query，
-  与 POST JSON 走同一海量库/二级分类/idj 独立库逻辑；
-- 更新路由回归基线，避免后续改动丢失 GET 接管。
-
-### 兼容性
-
-- TV / 手机 App 的 POST 路径行为不变；
-- 电脑 Web 的 GET 虚拟库路径不再透传官方后端；
-- idj、4K等 v1.2.20/v1.2.21 修复全部保留。
-
-
-## v1.2.22 — 汇总海量库 / idj 独立库最终修复（补发）
-
-> v1.2.21 打包后继续发现并修复了 4K 翻页卡死、idj 独立库影视端不显示、
-> idj 独立库列表 NameError、idj 搜索占位集被聚合丢弃等问题；本版将这些
-> 代码改动完整打包，避免安装包落后于工作区修复。
-
-### 汇总修复
-
-- **4K影视**：借电影路由的 4K 派生库 pagecount 封顶 30 页，避免 250 页
-  深翻导致网页版 HTTP 000 超时。
-- **idj 独立库**：影视端无条件显示独立库卡；`item/list` 直接调插件
-  `home()` 出列表，不走 CMS 分类深翻；修复 `storemod.make_guid` 导致的 500。
-- **idj 搜索/详情**：搜索占位集标记为可解析直链，聚合不再丢；点开详情
-  懒装载插件真实分集；多线路 `line/play_from` 透传给插件 `play()`。
-- **网页空卡防护**：无内容/无海报的独立库不注入空卡；分类卡脏路由
-  归属 `.get()` 兜底，避免网页版整页异常。
-
-### 真机复测（当前 NAS v1.2.21 服务端）
-
-无鉴权本地接口逐库验证：海量电影/剧集/动漫/综艺、纪录片、4K、热门短剧、
-海外、AI漫剧、教育、体育、直播、少儿、音乐MV、伦理、日韩成人、国产系列、
-欧美专区、AI成人短剧全部 `item/list code=0` 且有 rows；二级分类卡点入也正常。
-
-
-## v1.2.21 — 修复 4K 影视库打开卡死（网页版「网络异常」）
-
-> v1.2.20 修复了 idj 空卡导致的首页拖崩后，逐库复测发现 4K 影视
-> （📽）库打开仍异常：item/list 超时断连（HTTP 000）。
-
-### 根因
-
-- `uhd` 分类在源没有「4K」分类名时**借电影分类路由翻页**，再按片名画质
-  过滤出真 4K（`_uhd_fallback_routes`）。
-- 但 `pagecount('uhd')` 直接沿用 movie 路由的 pagecount（常见 250 页），
-  打开 4K 库就逐页拉电影分类到 250 页 → 长期不返回 → 网页端超时断连
-  （HTTP 000 → 整页「网络异常」）。这是 4K 库特有的翻页无界缺陷。
-
-### 修复
-
-- `pagecount('uhd')`：借 movie 路由（fallback）时**翻页封顶 30 页**；
-  有 uhd 专用路由的源仍按真实 pagecount。4K 在整库稀疏，30 页内足够
-  首屏 22 条；翻过的页进 dense 缓存，滚动不重复请求。
-
-### 全库自检（离线）
-
-- 20 个分类 cat（movie/tv/anime/variety/documentary/uhd/shortdrama/
-  overseas/ai_comic/ted/sports/live/kids/opera/music + 5 个福利分类）：
-  `available/total/subgenres` 无异常，`CATALOG_GUIDS` 与分类定义完全对齐。
-- 真机逐库 item/list 复测（v1.2.20）：海量电影/剧集/动漫/综艺/纪录片/
-  热门短剧/海外/AI漫剧/伦理 全部 code=0 正常；仅 4K 异常，本版修复。
+此处省略一万字.......
 
 
 ## v1.2.20 — 修复网页版海量库打不开 + idj 独立媒体库出数据
