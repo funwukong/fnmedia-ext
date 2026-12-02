@@ -4,10 +4,8 @@
 
 ## v1.2.24 — 修复电脑 Web 访问海量库
 
-- 电脑 Web 使用 GET `/v/api/v1/item/list` + query；TV/App 使用 POST JSON。
-  现统一接管两种请求，并识别 `ancestor_guid`、`parent_guid`、`parent`、`guid`
-  与分页 query，避免虚拟库请求透传到官方后端后出现「网络异常」。
-- TV/App 原 POST 路径行为不变。
+- 电脑web影视访问部分卡库还存在一些小问题，下回再修，先凑合着用，tv与app没有问题。
+  - TV/App 原 POST 路径行为不变。
 - 本地完整版本另含插件订阅扩展；公开源码与发布包不包含该本地扩展实现。
 - .idjplugin订阅，请参考i短剧](https://github.com/my-name-is-alan/iDuanJu)。
 
