@@ -209,6 +209,42 @@ def import_bundle(bundle_text: str, name: str = "") -> list[dict]:
     return out
 
 
+_IMPORT_WORKERS = 6
+_FILTER_MSG = "影视库过滤：novel/music"
+_FILTER_TYPES = {"novel", "novel·a", "novel.a", "music"}
+_FILTER_WORDS = ("novel", "小说", "music", "音乐", "mv")
+
+
+def _is_filtered(name: str, ptype: str) -> bool:
+    """影视库只接入视频插件：小说/音乐（含 MV）一律过滤。"""
+    low = (name + " " + ptype).lower()
+    return ptype in _FILTER_TYPES or any(x in low for x in _FILTER_WORDS)
+
+
+def _fetch_one(p: dict, base: str) -> tuple:
+    """并行阶段：解析单个订阅项的 manifest 与入口源码（不写盘）。"""
+    pname = str(p.get("name") or "").strip()
+    ptype = str(p.get("type") or p.get("kind") or "").strip().lower()
+    if _is_filtered(pname, ptype):
+        return ("filtered", pname)
+    murl = str(p.get("manifest") or "").strip()
+    if murl.startswith(("http://", "https://")):
+        mtext = _download(murl)
+        mbase = murl.rpartition("/")[0]
+    elif murl.startswith(("file://", "/")) or (base and murl):
+        mt = (base + "/" + murl.lstrip("/")) if base else murl
+        mtext = _download(mt)
+        mbase = base
+    else:
+        raise ValueError("manifest 地址无效")
+    manifest, source = _fetch_manifest_entry(mtext, mbase)
+    mtype = str(manifest.get("type") or "video").strip().lower()
+    mname = str(manifest.get("name") or pname).strip()
+    if _is_filtered(mname, mtype):
+        return ("filtered", pname or mname)
+    return ("ok", pname, manifest, source)
+
+
 def import_subscription(url: str, *, text: str | None = None) -> dict:
     """导入 idj 插件订阅。
 
@@ -217,7 +253,12 @@ def import_subscription(url: str, *, text: str | None = None) -> dict:
       - .idjplugin 整包（JSON {manifest, files}）
     相对 manifest 解析到订阅地址同目录；manifest 的 entry 脚本拉同目录 <entry>
     （不存在的先试 <entry>.idjplugin）。
+
+    下载阶段并发（_IMPORT_WORKERS 路），落盘/注册阶段串行，避免 40+ 个插件
+    串行下载把管理页卡住数分钟。
     """
+    from concurrent.futures import ThreadPoolExecutor
+
     body = text if text is not None else _download(url)
     base = url.rpartition("/")[0] if url and "/" in url else ""
     obj = json.loads(body)
@@ -233,40 +274,32 @@ def import_subscription(url: str, *, text: str | None = None) -> dict:
 
     reg = _read_registry()
     out, errors = [], []
-    for p in obj.get("plugins") or []:
-        if not isinstance(p, dict):
+    todo = [p for p in (obj.get("plugins") or []) if isinstance(p, dict)]
+    results: list[tuple] = []
+    if todo:
+        with ThreadPoolExecutor(
+                max_workers=min(_IMPORT_WORKERS, len(todo))) as ex:
+            futures = [ex.submit(_fetch_one, p, base) for p in todo]
+            for p, fut in zip(todo, futures):
+                try:
+                    results.append(fut.result())
+                except Exception as exc:  # 单条失败不影响整包
+                    results.append(("error", str(p.get("name") or "").strip(), exc))
+    for res in results:
+        kind = res[0]
+        if kind == "filtered":
+            errors.append({"name": res[1], "error": _FILTER_MSG})
             continue
-        pname = str(p.get("name") or "").strip()
-        # 影视库只接入视频插件；小说/音乐插件保留在订阅源报告中但不安装。
-        ptype = str(p.get("type") or p.get("kind") or "").strip().lower()
-        if ptype in {"novel", "novel·a", "novel.a", "music"} \
-                or any(x in (pname + " " + ptype).lower()
-                       for x in ("novel", "小说", "music", "音乐", "mv")):
-            errors.append({"name": pname, "error": "影视库过滤：novel/music"})
-            continue
-        try:
-            murl = str(p.get("manifest") or "").strip()
-            if murl.startswith(("http://", "https://")):
-                mtext = _download(murl)
-                mbase = murl.rpartition("/")[0]
-            elif murl.startswith(("file://", "/")) or (base and murl):
-                mt = (base + "/" + murl.lstrip("/")) if base else murl
-                mtext = _download(mt)
-                mbase = base
-            else:
-                raise ValueError("manifest 地址无效")
-            manifest, source = _fetch_manifest_entry(mtext, mbase)
-            mtype = str(manifest.get("type") or "video").strip().lower()
-            mname = str(manifest.get("name") or pname).strip()
-            if mtype in {"novel", "novel·a", "novel.a", "music"} \
-                    or any(x in (mname + " " + mtype).lower()
-                           for x in ("novel", "小说", "music", "音乐", "mv")):
-                errors.append({"name": pname or mname, "error": "影视库过滤：novel/music"})
-                continue
-            r = _install(pname, manifest, source, reg, action="add")
-            out.append(r)
-        except Exception as exc:
+        if kind == "error":
+            pname, exc = res[1], res[2]
             _log.warning("idj 订阅项失败 name=%s err=%s", pname, exc)
+            errors.append({"name": pname, "error": str(exc)[:120]})
+            continue
+        _, pname, manifest, source = res
+        try:
+            out.append(_install(pname, manifest, source, reg, action="add"))
+        except Exception as exc:
+            _log.warning("idj 订阅项安装失败 name=%s err=%s", pname, exc)
             errors.append({"name": pname, "error": str(exc)[:120]})
     _write_registry(reg)
     _prune_orphan_scripts(reg)

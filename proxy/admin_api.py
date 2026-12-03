@@ -1986,17 +1986,21 @@ async def ext_import_idj(request: Request):
     body = await request.json()
     try:
         if body.get("url"):
-            res = idjmod.import_subscription(str(body["url"]).strip())
+            res = await asyncio.to_thread(
+                idjmod.import_subscription, str(body["url"]).strip())
         elif body.get("text"):
             text = str(body["text"])
             if text.lstrip().startswith("{"):
                 obj = json.loads(text)
                 if isinstance(obj, dict) and "plugins" in obj:
-                    res = idjmod.import_subscription("", text=text)
+                    res = await asyncio.to_thread(
+                        idjmod.import_subscription, "", text=text)
                 else:
-                    res = {"items": idjmod.import_bundle(text)}
+                    res = {"items": await asyncio.to_thread(
+                        idjmod.import_bundle, text)}
             else:
-                res = idjmod.import_subscription("", text=text)
+                res = await asyncio.to_thread(
+                    idjmod.import_subscription, "", text=text)
         else:
             return JSONResponse({"code": 400, "msg": "需提供 url 或 text"}, status_code=400)
         rows = idjmod.remote_sources()
