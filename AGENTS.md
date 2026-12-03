@@ -1,7 +1,7 @@
 # AGENTS.md · fnmedia-ext 工程说明
 
 > 本文件是给后续接手者（人或 AI）的仓库级说明：讲清楚「这是什么、代码怎么跑、改动要遵守什么、坑在哪」。
-> 内容基于对当前工作副本的通读与实测（2026-12-03，HEAD = v1.2.18）。
+> 内容基于对当前工作副本的通读与实测（2026-12-03，HEAD = v1.2.19）。
 
 ## 1. 项目定位
 
@@ -137,6 +137,19 @@ streams / play / media / favorite / history` 等类；`_LIVE_MERGE_PATHS` 是需
 | T4 | 远程 T4 协议接入（见 `docs/T4_*.md`），详情/播放走 `t4_service` |
 | 红果短剧 | `hgdj.py`，只查本地已缓存标题 |
 | 网盘 | `pan*.py`（夸克/UC/阿里），私有特性 |
+
+### 分类库全集（19 个）
+
+- 常规 15 个（进跨源聚合 `CATS`）：`movie / tv / anime / variety / documentary / uhd /
+  shortdrama / overseas / ai_comic / ted / sports / live / kids / opera / music`
+- 福利 5 个（只在 `_welfare_on()` 且源 `adult=true` 时建路由，**不进** `CATS`）：
+  `adult / ai_adult / jp_adult / domestic / europe_adult`
+- `ai_adult`（🔞🤖AI成人短剧，v1.2.19 新增）合并：`AI成人短剧 / AI成人漫剧 / AI擦边短剧 /
+  AI伦理短剧 / AI情色短剧 / 成人短剧 / 成人漫剧 / 成人微短剧`。
+  判定顺序必须是 `_AI_ADULT_KW` → `_AI_COMIC_KW` → `_EXCLUDE_KW`，否则「AI成人漫剧」会被
+  「漫剧」抢进 AI 漫剧库、被排除表裸词「AI」丢弃。
+- 新增分类要同步 5 处：`CATALOG_GUIDS`（固定 guid）、`catalog_title`、`WELFARE_CATS`、
+  `libfilter._KNOWN_CATALOG_CATS` 与福利集合、`app.py` 里 `ADULT_CAT` 的四处门控。
 
 ## 8. idj1 插件子系统
 
@@ -276,6 +289,8 @@ python -m pytest tests/test_idj.py -q --basetemp=... -k import
    新增宽捕获要么加 `_log.debug(...)`，要么改成窄捕获，否则会红。
 4. `tests/test_idj_phase2.py` 会往**产品目录** `proxy/assets/drpy/idj/sub/` 写临时脚本并改 registry，
    跑完自行清理；不要在该目录手工留文件。
+5. **不要给 pytest 设 `PYTHONIOENCODING=utf-8`**：`test_build_workflow.py` 会用子进程跑脚本，
+   子进程输出 UTF-8、父进程按 GBK 解码 → 3 个用例必失败（属环境假阳性，去掉该变量即过）。
 
 ## 13. 已知问题（按优先级）
 
@@ -317,6 +332,7 @@ $h = (Get-FileHash -Algorithm SHA256 'fnmedia-ext-1.2.18.fpk').Hash
 | v1.2.16 | 管理页 idj 卡片 + 导入/启停/删除 UI；首屏有界等待；详情单飞；孤儿脚本清理；公开构建剥离 `IDJ` |
 | v1.2.17 | 订阅导入 6 路并发 + 后台线程执行（42 插件 185s → 48s）；宽捕获收窄 |
 | v1.2.18 | 修复 `ext_import_idj` 的 `NameError: config`（导入必失败）；补接口级回归测试 |
+| v1.2.19 | 新增福利库 `ai_adult`（🔞🤖AI成人短剧），合并 AI 成人短剧/漫剧等 8 类分类名 |
 
 验证结论：全量 `1653 passed / 3 skipped / 5 failed`（5 个为 §12 的既有顺序污染，基线上同样失败）；
 真实订阅导入 42 个插件、过滤 8 个小说/音乐站点、0 失败。

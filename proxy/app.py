@@ -2743,7 +2743,7 @@ async def _catalog_subcat_list(cat: str, genre: str, body: dict, client,
         return JSONResponse(_catalog_subcat_empty(cat, genre))
     vcat = f"{cat}{catalogmod.SUBCAT_SEP}{genre}"
     # 扩展库走独立开关；其余随海量主开关（与一级库判定一致）。
-    if cat == catalogmod.ADULT_CAT:
+    if cat in (catalogmod.ADULT_CAT, catalogmod.AI_ADULT_CAT):
         gate = catalogmod._welfare_on() and catalog.available(vcat)
     else:
         gate = catalog_enabled() and catalog.available(vcat)
@@ -3797,17 +3797,19 @@ async def mediadb_sum(request: Request):
                     payload["data"][CATALOG_LIB_GUIDS[cat]] = n
                     total_added += n
     # 扩展库独立开关自己的计数（独立于海量主开关）
-    if catalogmod._welfare_on() and catalog.available(catalogmod.ADULT_CAT):
-        n = catalog.total(catalogmod.ADULT_CAT)
-        if n:
-            payload["data"][CATALOG_LIB_GUIDS[catalogmod.ADULT_CAT]] = n
-            total_added += n
+    for _wcat in (catalogmod.ADULT_CAT, catalogmod.AI_ADULT_CAT):
+        if catalogmod._welfare_on() and catalog.available(_wcat):
+            n = catalog.total(_wcat)
+            if n:
+                payload["data"][CATALOG_LIB_GUIDS[_wcat]] = n
+                total_added += n
     for s in standalone_sources_active():
         scope = s["id"]
         if catalog.standalone_available(scope):
             pool = list(catalogmod.CATALOG_CATEGORIES)
             if catalogmod._welfare_on() and s.get("adult"):
-                pool = pool + [(catalogmod.ADULT_CAT, "", "")]
+                pool = pool + [(c, "", "") for c in
+                               (catalogmod.ADULT_CAT, catalogmod.AI_ADULT_CAT)]
             n = sum(catalog.total(c, scope) for c, _, _ in pool)
             if n:
                 payload["data"][standalone_lib_guid(scope)] = n
@@ -4748,7 +4750,7 @@ async def item_list(request: Request):
         mdb_name = catalogmod.catalog_title(ccat)
         mdb_cat = catalogmod.catalog_mdb(ccat)
         # 扩展库走独立开关（不受海量主开关影响）；其余分类随海量主开关。
-        if ccat == catalogmod.ADULT_CAT:
+        if ccat in (catalogmod.ADULT_CAT, catalogmod.AI_ADULT_CAT):
             _cat_gate = catalogmod._welfare_on() and catalog.available(ccat)
         else:
             _cat_gate = catalog_enabled() and catalog.available(ccat)
@@ -5134,7 +5136,8 @@ async def item_detail(guid: str, request: Request):
             return JSONResponse({"code": 0, "msg": "", "data": data})
         _pool = list(catalogmod.CATALOG_CATEGORIES)
         if catalogmod._welfare_on() and src.get("adult"):
-            _pool = _pool + [(catalogmod.ADULT_CAT, "", "")]
+            _pool = _pool + [(c, "", "") for c in
+                             (catalogmod.ADULT_CAT, catalogmod.AI_ADULT_CAT)]
         n = sum(catalog.total(c, sscope) for c, _, _ in _pool)
         data = inj._base_item(
             guid=guid, type="MediaDB", title=standalone_lib_name(src),

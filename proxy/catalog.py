@@ -98,6 +98,7 @@ CATALOG_GUIDS = {
     "ai_comic": "6784f423ff4be5af4fe60cde6c8da303",
     "ted": "34883d4af44ca4a5539cb38827158294",
     "adult": "411515e17c85709cf1966697b7b2c58e",
+    "ai_adult": "4990241919c24774c776e4b5b1ef8cc4",
     "jp_adult": "1da6f6024e13cd963384ca32151a9a68",
     "domestic": "89fc9a5d4d3253ccab527b5808c8d8c4",
     "europe_adult": "92f724d4d361966cf617f201fec0e76d",
@@ -210,6 +211,11 @@ def is_uhd_title(title: str, remarks: str) -> bool:
 _SHORT_KW = ("短剧", "微短剧", "剧场", "短剧大全", "其他短剧", "爽文短剧")
 # P2 新增：AI漫剧（先于 _EXCLUDE_KW 判定，见 classify），海外剧（先于普通剧集判定）。
 _AI_COMIC_KW = ("AI漫剧", "AI动漫", "AI漫画", "动态漫画", "漫剧")
+# AI/成人短剧合并库：AI 成人短剧、AI 成人漫剧、成人短剧等统一进 🔞🤖AI成人短剧。
+# 判定必须在 _AI_COMIC_KW 之前（否则「AI成人漫剧」会被「漫剧」抢进 AI 漫剧库），
+# 也必须在 _EXCLUDE_KW 之前（排除表里有裸词「AI」）。
+_AI_ADULT_KW = ("AI成人", "AI擦边短剧", "AI伦理短剧", "AI情色短剧",
+                "AI色情短剧", "成人短剧", "成人漫剧", "成人微短剧")
 # P2 追加：TED（现显示为“教育”）（大小写不敏感，用小写匹配，见 classify）。
 _TED_KW = ("ted", "ted演讲", "tedx", "ted-ed", "ted演讲")
 # cat-core 新增：体育 / 直播 / 少儿 / 戏曲 / 音乐（判定顺序见 classify）。
@@ -296,10 +302,12 @@ _NEUTRAL_KW = ("解说", "预告", "花絮", "资讯", "新闻", "体育", "赛�
 
 # 福利分类使用的内部 cat id（不进入 CATS，故永不进入跨源聚合的四个海量库）
 ADULT_CAT = "adult"
+AI_ADULT_CAT = "ai_adult"
 JP_ADULT_CAT = "jp_adult"
 DOMESTIC_CAT = "domestic"
 EUROPE_ADULT_CAT = "europe_adult"
-WELFARE_CATS = (ADULT_CAT, JP_ADULT_CAT, DOMESTIC_CAT, EUROPE_ADULT_CAT)
+WELFARE_CATS = (ADULT_CAT, AI_ADULT_CAT, JP_ADULT_CAT, DOMESTIC_CAT,
+                EUROPE_ADULT_CAT)
 
 try:
     import features
@@ -338,6 +346,8 @@ def is_redline(*texts: str) -> bool:
 def catalog_title(cat: str) -> str:
     if cat == ADULT_CAT:
         return "🔞伦理片"
+    if cat == AI_ADULT_CAT:
+        return "🔞🤖AI成人短剧"
     if cat == JP_ADULT_CAT:
         return "🔞日韩成人"
     if cat == DOMESTIC_CAT:
@@ -363,6 +373,10 @@ def classify(name: str) -> str | None:
     n = (name or "").strip()
     nl = n.lower()
     if not n:
+        return None
+    # 成人向 AI/短剧：既不能进 AI 漫剧库，也不能进普通短剧库；
+    # 是否收录由 classify_source_class 的福利段（独立开关）决定。
+    if any(k in n for k in _AI_ADULT_KW):
         return None
     # P2：AI漫剧先于脏类排除判定——“漫剧 / AI”曾在 _EXCLUDE_KW 里，
     # 现在是正式分类，不再当噪音丢掉。
@@ -439,6 +453,8 @@ def classify_source_class(name: str, adult_allowed: bool) -> str | None:
     # _ADULT_KW 的第二段永远看不到它们。福利开关开时先认成人词，再走
     # 常规分类；开关关时本段不生效，常规路由与改前完全一致。
     if _welfare_on():
+        if any(k in n for k in _AI_ADULT_KW):
+            return AI_ADULT_CAT
         if any(k in n for k in _JP_ADULT_KW):
             return JP_ADULT_CAT
         if any(k in n for k in _EUROPE_ADULT_KW):
