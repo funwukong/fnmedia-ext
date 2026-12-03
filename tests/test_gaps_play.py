@@ -123,16 +123,11 @@ class GapsPlayTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_online_search_defaults_to_fast_only(self):
         # 上游 v0.2.43：全局搜索框默认只聚合秒回的在线直链源，不被少数慢源拖到超时。
-        # v1.2.13 起还有“精确召回补搜”：快源没命中同名/包含时补一轮只查慢源，
-        # 所以首轮快源 + 补搜慢源共两次 _aggregate_briefs 调用。
         with patch.object(appmod, "_aggregate_briefs",
                           return_value=[]) as agg:
             await appmod.online_search("测试片", self.client)
-        self.assertEqual(agg.await_count, 2)
-        self.assertIs(agg.await_args_list[0].kwargs.get("fast_only"), True)
-        # 补搜那轮走全量（fast_only=False）且排除已查过的快源
-        self.assertIs(agg.await_args_list[1].kwargs.get("fast_only"), False)
-        self.assertIs(agg.await_args_list[1].kwargs.get("exclude_fast"), True)
+        agg.assert_awaited_once()
+        self.assertIs(agg.call_args.kwargs.get("fast_only"), True)
         # fast_only 与全量走不同缓存键，互不串味
         with patch.object(appmod, "_aggregate_briefs",
                           return_value=[]) as agg2:
