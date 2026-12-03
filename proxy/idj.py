@@ -298,7 +298,7 @@ def import_subscription(url: str, *, text: str | None = None) -> dict:
         _, pname, manifest, source = res
         try:
             out.append(_install(pname, manifest, source, reg, action="add"))
-        except Exception as exc:
+        except (ValueError, OSError, RuntimeError, KeyError, TypeError) as exc:
             _log.warning("idj 订阅项安装失败 name=%s err=%s", pname, exc)
             errors.append({"name": pname, "error": str(exc)[:120]})
     _write_registry(reg)
