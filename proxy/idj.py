@@ -48,6 +48,31 @@ def _script_path(key: str) -> str:
     return os.path.join(_SUB_DIR, key + ".js")
 
 
+def _prune_orphan_scripts(reg: dict) -> list[str]:
+    """Delete plugin scripts no longer referenced by the registry (item F).
+
+    A plugin upgrade changes the derived key (id|version|md5), so the old
+    <key>.js stays on disk forever. Registry is the single source of truth.
+    """
+    keep = {str(k) + ".js" for k in reg}
+    removed: list[str] = []
+    try:
+        names = os.listdir(_SUB_DIR)
+    except OSError:
+        return removed
+    for fn in names:
+        if not fn.endswith(".js") or fn in keep:
+            continue
+        try:
+            os.unlink(os.path.join(_SUB_DIR, fn))
+            removed.append(fn)
+        except OSError:
+            _log.debug("idj prune failed: %s", fn, exc_info=True)
+    if removed:
+        _log.info("idj pruned orphan scripts: %s", ", ".join(sorted(removed)))
+    return removed
+
+
 def _sha256_b64(data: bytes) -> str:
     return "sha256-" + base64.b64encode(hashlib.sha256(data).digest()).decode()
 
@@ -180,6 +205,7 @@ def import_bundle(bundle_text: str, name: str = "") -> list[dict]:
     reg = _read_registry()
     out = [_install(name, manifest, source, reg)]
     _write_registry(reg)
+    _prune_orphan_scripts(reg)
     return out
 
 
@@ -243,6 +269,7 @@ def import_subscription(url: str, *, text: str | None = None) -> dict:
             _log.warning("idj 订阅项失败 name=%s err=%s", pname, exc)
             errors.append({"name": pname, "error": str(exc)[:120]})
     _write_registry(reg)
+    _prune_orphan_scripts(reg)
     return {"added": sum(1 for r in out if r["change"] == "add"),
             "updated": sum(1 for r in out if r["change"] == "updated"),
             "items": out, "errors": errors}

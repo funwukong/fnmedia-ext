@@ -32,7 +32,7 @@ import re
 import sys
 from pathlib import Path
 
-FEATURES = ("DDUO", "ADULT", "CATVOD", "DRPY")
+FEATURES = ("DDUO", "ADULT", "CATVOD", "DRPY", "IDJ")
 
 # 整文件/目录删除（相对目录的 POSIX 路径）。
 # 除专有源码/资产外，构建工具与内部发布说明也不进入公开产物。
@@ -53,6 +53,7 @@ DROP_FILES = {
    "proxy/spiders.py",
    "proxy/assets/spiders",
    "proxy/runner_client.py",
+    "proxy/idj.py",      # iDuanJu 插件桥（依赖 assets/drpy 的 Node 宿主），私有
    "spider-runner",     # 外挂爬虫运行时（JVM/Node/Android sidecar）
     "tools",            # 剥离器 / 部署与发布脚本（内部工具）
     ".dockerignore",    # 仅容器构建用，公开包不含 docker 资产
@@ -73,7 +74,7 @@ BLOCK_RE = re.compile(
 CLOSE_RE = re.compile(r"<<<\s*PRIVATE:(?P<tag>[A-Z_]+)")
 
 # 公开构建里直接写成不带任何标记的普通常量（不残留 PRIVATE 字样）
-PY_FLAGS = "# 可选特性在公开构建中均关闭\nDDUO = False\nADULT = False\nCATVOD = False\nDRPY = False"
+PY_FLAGS = "# 可选特性在公开构建中均关闭\nDDUO = False\nADULT = False\nCATVOD = False\nDRPY = False\nIDJ = False"
 JS_FLAGS = "const FEAT_DDUO=false,FEAT_ADULT=false;"
 
 

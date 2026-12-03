@@ -1217,18 +1217,100 @@ def _idj_ep_key(source: dict, line: str, eid: str, idx: int) -> str:
     return _hl.md5((str(source.get("id", "")) + "|" + line + "|" + eid).encode()).hexdigest()[:16] + f"|{idx}"
 
 
-async def idj_home_titles(source: dict, limit: int = 200) -> list[OnlineTitle]:
+@dataclass
+class _IdjHomeCacheEntry:
+    titles: list["OnlineTitle"]
+    built_at: float
+    fut: object = None
+
+
+_IDJ_HOME_CACHE_TTL = 60.0
+_idj_home_cache: dict[str, _IdjHomeCacheEntry] = {}
+
+
+def _idj_home_cache_key(source: dict) -> str:
+    return str(source.get("id") or source.get("api") or "")
+
+
+async def _idj_home_fetch(source: dict) -> list[OnlineTitle]:
     import idj as _idjmod
-    try:
-        fut = asyncio.to_thread(_idjmod.home, source)
-        res = await asyncio.wait_for(asyncio.shield(fut), timeout=12)
-    except Exception:
-        _log.debug("idj_home_titles failed: source=%s", source.get("id"),
-                   exc_info=True)
-        return []
+    fut = asyncio.ensure_future(asyncio.to_thread(_idjmod.home, source))
+    res = await asyncio.wait_for(asyncio.shield(fut), timeout=12)
     rows = (res.get("items") or []) if isinstance(res, dict) else (res or [])
-    return [t for row in rows[:limit]
-            for t in [_idj_map_item(source, row)] if t and t.title]
+    return [t for row in rows for t in [_idj_map_item(source, row)] if t and t.title]
+
+
+def _idj_home_start(source: dict) -> "asyncio.Future":
+    """Start one fetch task, register it as in-flight and cache the result."""
+    key = _idj_home_cache_key(source)
+
+    async def _run():
+        try:
+            titles = await _idj_home_fetch(source)
+        except Exception:
+            _log.debug("idj_home fetch failed: source=%s", key, exc_info=True)
+            titles = []
+        _idj_home_cache[key] = _IdjHomeCacheEntry(titles, time.monotonic(),
+                                                  fut=None)
+        return titles
+
+    fut = asyncio.ensure_future(_run())
+    _idj_home_cache[key] = _IdjHomeCacheEntry([], time.monotonic(), fut=fut)
+    return fut
+
+
+def _idj_home_pending(source: dict) -> "asyncio.Future":
+    """Return the in-flight fetch for this source, starting one if needed."""
+    entry = _idj_home_cache.get(_idj_home_cache_key(source))
+    if entry is not None and entry.fut is not None and not entry.fut.done():
+        return entry.fut
+    return _idj_home_start(source)
+
+
+async def idj_home_warm(source: dict) -> None:
+    """Warm the standalone idj library cache in the background (item A)."""
+    entry = _idj_home_cache.get(_idj_home_cache_key(source))
+    if (entry is not None and not entry.titles and entry.fut is None
+            and time.monotonic() - entry.built_at < 10.0):
+        # 刚失败过：10s 内不再重复点火，避免库列表刷新把 sidecar 打爆。
+        return
+    _idj_home_pending(source)
+
+
+async def idj_home_titles(source: dict, limit: int = 200) -> list[OnlineTitle]:
+    """60s cache + single-flight, never hitting the sidecar queue twice (item G)."""
+    key = _idj_home_cache_key(source)
+    entry = _idj_home_cache.get(key)
+    if (entry is not None and entry.titles
+            and time.monotonic() - entry.built_at < _IDJ_HOME_CACHE_TTL):
+        return entry.titles[:limit]
+    fut = _idj_home_pending(source)
+    try:
+        titles = await asyncio.wait_for(asyncio.shield(fut), timeout=12)
+    except Exception:
+        _log.debug("idj_home_titles failed: source=%s", key, exc_info=True)
+        return []
+    return list(titles)[:limit]
+
+
+async def idj_home_quick(source: dict, limit: int = 200,
+                         wait: float = 6.0) -> list[OnlineTitle]:
+    """Bounded wait for list/detail views: on timeout return cache and let the
+    fetch keep running in the background, so the client never waits 12s and
+    reports a network error."""
+    key = _idj_home_cache_key(source)
+    entry = _idj_home_cache.get(key)
+    if (entry is not None and entry.titles
+            and time.monotonic() - entry.built_at < _IDJ_HOME_CACHE_TTL):
+        return entry.titles[:limit]
+    fut = _idj_home_pending(source)
+    try:
+        titles = await asyncio.wait_for(asyncio.shield(fut), timeout=wait)
+    except Exception:
+        _log.debug("idj_home_quick timed out: source=%s wait=%.1f", key, wait)
+        cached = _idj_home_cache.get(key)
+        return list(cached.titles)[:limit] if cached and cached.titles else []
+    return list(titles)[:limit]
 
 
 async def idj_search_source(client, source: dict, keyword: str) -> list[OnlineTitle]:

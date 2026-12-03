@@ -842,6 +842,29 @@ html[data-hide-score] .qbadge{font-size:10px}
       </div>
       <!-- <<< PRIVATE:DRPY -->
 
+      <!-- >>> PRIVATE:IDJ -->
+      <div class="card" style="margin-top:14px">
+        <div class="card-title">🟢 idj1 插件订阅（.idjplugin）</div>
+        <p class="card-sub">导入 iDuanJu 短剧/视频插件（<code>export default</code> 单文件 JS）。支持<strong>订阅 JSON</strong>
+          （<code>{name, plugins:[{manifest,…}]}</code>，manifest 可为相对路径）或<strong>.idjplugin 整包</strong>。
+          导入后每个插件作为独立源出现在<strong>「资源站」列表</strong>（带 <span class="tag" style="color:#0a7">IDJ</span> 标记），
+          可单独启用/停用/删除，并参与搜索与播放；插件 <code>host.*</code> 沙箱内运行，仅允许其声明域名。
+          订阅里的小说/音乐插件会被自动过滤，不进入影视库。</p>
+        <div class="row">
+          <input type="text" id="idjSubUrl" placeholder="插件订阅 URL（如 https://xduo.bbroot.com/idj/duanju.json）或 .idjplugin 整包地址" style="flex:2"/>
+          <button class="primary small" onclick="importIdjSubscription('url')">按 URL 导入</button>
+        </div>
+        <label class="field"><textarea id="idjSubText" rows="5" placeholder="或直接粘贴订阅 JSON / .idjplugin 整包文本…"></textarea></label>
+        <div class="btn-row">
+          <button class="primary small" onclick="importIdjSubscription('text')">解析并导入</button>
+          <button class="small" onclick="loadIdjPlugins()">刷新列表</button>
+        </div>
+        <div id="idjImportMsg" class="muted sm" style="margin-top:6px"></div>
+        <div class="card-title" style="margin-top:14px">已安装插件</div>
+        <div id="idjMgmt"><div class="muted sm">导入后自动显示；可在下方启用/停用或删除。</div></div>
+      </div>
+      <!-- <<< PRIVATE:IDJ -->
+
     </section>
 
     <!-- >>> PRIVATE:SCANLOGIN -->
@@ -1372,7 +1395,7 @@ async function switchPage(page){
   if(page==="search"){try{loadCacheMemory();
   loadAutoCacheClear();}catch(e){}try{loadPosterDisk();}catch(e){}}
   if(page==="sources"){try{loadHealth();}catch(e){}try{initSrcProxy();}catch(e){}}
-  if(page==="importsub"){try{if(!CFG)await loadStatus();}catch(e){}try{if(typeof initSubProxy==="function")initSubProxy();}catch(e){}try{loadAdfilter();}catch(e){}try{if(typeof loadDrpyMgmt==="function")loadDrpyMgmt();}catch(e){}}
+  if(page==="importsub"){try{if(!CFG)await loadStatus();}catch(e){}try{if(typeof initSubProxy==="function")initSubProxy();}catch(e){}try{loadAdfilter();}catch(e){}try{if(typeof loadDrpyMgmt==="function")loadDrpyMgmt();}catch(e){}try{if(typeof loadIdjPlugins==="function")loadIdjPlugins();}catch(e){}}
   if(page==="about"){loadUpdate(false);try{loadAdminToken();}catch(e){}}
   // >>> PRIVATE:SCANLOGIN
   if(page==="scanlogin"){try{await refreshPanScan();}catch(e){}try{await loadPansouCfg();}catch(e){}}
@@ -2613,6 +2636,81 @@ async function drRetry(key){
   if(r.code===0){toast("脚本下载成功，可启用");await loadDrpyMgmt();}else toast(r.msg||"重试失败","fail");
 }
 /* <<< PRIVATE:DRPY */
+
+/* >>> PRIVATE:IDJ */
+/* ---------- idj1 插件订阅管理 ---------- */
+async function importIdjSubscription(kind){
+  const msg=$("idjImportMsg");msg.innerHTML='<span class="muted sm">正在解析并导入 idj 插件，请稍候…</span>';
+  const payload={};
+  if(kind==="url"){
+    const u=$("idjSubUrl").value.trim();
+    if(!u){msg.innerHTML='<span class="hint" style="color:var(--danger)">请填写插件订阅 URL</span>';return;}
+    payload.url=u;
+  }else{
+    const t=$("idjSubText").value.trim();
+    if(!t){msg.innerHTML='<span class="hint" style="color:var(--danger)">请粘贴订阅 JSON 或 .idjplugin 整包</span>';return;}
+    payload.text=t;
+  }
+  try{
+    const r=await jpost("/v/api/ext/source/import-idj",payload);
+    if(r.code!==0){msg.innerHTML='<span class="hint" style="color:var(--danger)">导入失败：'+esc(r.msg||"")+'</span>';return;}
+    const d=r.data||{};
+    const imp=d.import||{};
+    const src=d.sources||{};
+    const added=imp.added||src.added||0;
+    const filtered=(imp.errors||[]).filter(e=>(e.error||"").includes("过滤"));
+    const realErr=(imp.errors||[]).filter(e=>!(e.error||"").includes("过滤"));
+    let h='<span style="color:var(--ok,#3a9)">导入完成：新增 '+added+'</span>';
+    if(filtered.length)h+='<br/><span class="tag warn">已过滤 '+filtered.length+' 个小说/音乐插件</span>';
+    if(realErr.length)h+='<br/><span class="tag warn">'+esc(String(realErr.length))+' 项失败</span>';
+    msg.innerHTML=h;
+    $("idjSubUrl").value="";$("idjSubText").value="";
+    toast("idj 插件导入完成");
+    await loadIdjPlugins();
+    try{await loadStatus();}catch(e){}
+  }catch(e){msg.innerHTML='<span class="hint" style="color:var(--danger)">导入出错：'+esc(String(e))+'</span>';}
+}
+async function loadIdjPlugins(){
+  const box=$("idjMgmt");if(!box)return;
+  try{
+    const r=await jget("/v/api/ext/idj/status");
+    if(r.code!==0){box.innerHTML='<div class="hint">加载失败</div>';return;}
+    const d=r.data||{},plugs=(d.plugins||[]);
+    if(!plugs.length){box.innerHTML='<div class="muted sm">尚未导入 idj 插件，请在上方粘贴订阅或整包导入。</div>';return;}
+    let h='<div class="subgrp"><div class="subgrp-t">共 '+plugs.length+' 个插件</div>';
+    plugs.forEach(s=>{
+      const ready=s.script_ready!==false;
+      const tag=s.enabled?'<span class="tag">已启用</span>'
+        :'<span class="tag warn">'+(ready?'已停用':'脚本未就绪')+'</span>';
+      const typeTxt=esc(s.type||"video");
+      const cb=ready?('<label style="display:flex;align-items:center;gap:5px;font-size:12px;cursor:pointer">'
+        +'<input type="checkbox" '+(s.enabled?"checked":"")+' onchange="idjToggle(this,\''+esc(s.key)+'\')" '
+        +'style="width:14px;height:14px;accent-color:var(--accent)"/>启用</label>'):'';
+      const del='<button class="small" style="padding:2px 8px" onclick="idjRemove(\''+esc(s.key)+'\',\''+esc(s.name)+'\')">删</button>';
+      h+='<div class="subrow"><span>'+esc(s.name)
+        +' <span class="tag" style="opacity:.7">'+typeTxt+(s.adult?'·A':'')+'</span></span>'
+        +'<span style="display:flex;align-items:center;gap:8px">'+tag+cb+del+'</span></div>';
+    });
+    h+='</div>';
+    box.innerHTML=h;
+  }catch(e){box.innerHTML='<div class="hint" style="color:var(--danger)">'+esc(String(e))+'</div>';}
+}
+async function idjToggle(el,key){
+  try{
+    const r=await jpost("/v/api/ext/idj/remote-toggle",{key,enabled:el.checked});
+    if(r.code===0){toast(el.checked?"已启用":"已停用");await Promise.all([loadStatus(),loadIdjPlugins()]);}
+    else{toast(r.msg||"操作失败","fail");el.checked=!el.checked;}
+  }catch(e){toast(String(e),"fail");el.checked=!el.checked;}
+}
+async function idjRemove(key,name){
+  if(!confirm("确定删除插件「"+name+"」？"))return;
+  try{
+    const r=await jpost("/v/api/ext/idj/remote-remove",{key});
+    if(r.code===0){toast("已删除");await Promise.all([loadStatus(),loadIdjPlugins()]);}
+    else toast(r.msg||"删除失败","fail");
+  }catch(e){toast(String(e),"fail");}
+}
+/* <<< PRIVATE:IDJ */
 
 async function delSource(id,name){
   if(!confirm("确定删除资源站「"+name+"」？"))return;

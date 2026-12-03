@@ -3394,13 +3394,11 @@ async def mediadb_list(request: Request):
         for s in standalone_sources_active():
             scope = s["id"]
             if str(s.get("kind") or "") == "idj":
-                try:
-                    ps = [t.poster for t in await providers.idj_home_titles(s, limit=12)
-                          if t.poster][:8]
-                except Exception:
-                    _log.debug("mediadb idj poster failed: scope=%s", scope,
-                               exc_info=True)
-                    ps = []
+                # idj 独立库首屏不阻塞库列表：立即出空海报卡，后台预暖
+                # providers.idj_home_titles（60s 缓存+单飞），下次刷新命中。
+                _managed_task(providers.idj_home_warm(s),
+                              name=f"idj-warm:{scope}")
+                ps = []
                 inserts.append({
                     "guid": standalone_lib_guid(scope),
                     "title": standalone_lib_name(s),
@@ -3686,7 +3684,8 @@ async def mdb_detail(guid: str, request: Request):
         src = next((s for s in config.all_sources() if s["id"] == sscope), {})
         if str(src.get("kind") or "") == "idj":
             try:
-                titles = await providers.idj_home_titles(src, limit=12)
+                titles = await providers.idj_home_quick(
+                    src, limit=12, wait=_CATALOG_WINDOW_WAIT)
                 posters = [inj._poster(t.poster) for t in titles if t.poster][:8]
             except Exception:
                 posters = []
@@ -4687,7 +4686,8 @@ async def item_list(request: Request):
         lib_name = standalone_lib_name(src)
         if str(src.get("kind") or "") == "idj":
             try:
-                titles = await providers.idj_home_titles(src, limit=200)
+                titles = await providers.idj_home_quick(
+                    src, limit=200, wait=_CATALOG_WINDOW_WAIT)
                 rows = []
                 page = max(1, int(body.get("page") or body.get("page_index") or 1))
                 page_size = max(1, min(int(body.get("page_size") or 22), 100))
@@ -4935,8 +4935,11 @@ async def _load_t4_detail(guid: str, request: Request):
     return None
 
 
-async def _load_idj_detail(guid: str) -> bool:
-    """懒加载 idj 搜索占位卡的真实分集。"""
+_IDJ_DETAIL_FUT: dict[str, "asyncio.Future"] = {}
+
+
+async def _load_idj_detail_once(guid: str) -> bool:
+    """Lazily load the real episode list for an idj placeholder card."""
     brief = store.get_title_by_guid(guid)
     if not brief:
         return False
@@ -4962,6 +4965,26 @@ async def _load_idj_detail(guid: str) -> bool:
         return True
     except Exception:
         _log.debug("_load_idj_detail failed: guid=%s", guid, exc_info=True)
+        return False
+
+
+async def _load_idj_detail(guid: str) -> bool:
+    """Single-flight wrapper: concurrent opens share one sidecar call (item B)."""
+    fut = _IDJ_DETAIL_FUT.get(guid)
+    if fut is None or fut.done():
+        fut = asyncio.ensure_future(_load_idj_detail_once(guid))
+        _IDJ_DETAIL_FUT[guid] = fut
+
+        def _cleanup(done, _guid=guid):
+            if _IDJ_DETAIL_FUT.get(_guid) is done:
+                _IDJ_DETAIL_FUT.pop(_guid, None)
+
+        fut.add_done_callback(_cleanup)
+    try:
+        return await asyncio.wait_for(
+            asyncio.shield(fut), timeout=_IDJ_DETAIL_WAIT + 2)
+    except Exception:
+        _log.debug("_load_idj_detail join failed: guid=%s", guid, exc_info=True)
         return False
 
 
@@ -5096,7 +5119,8 @@ async def item_detail(guid: str, request: Request):
         src = next((s for s in config.all_sources() if s["id"] == sscope), {})
         if str(src.get("kind") or "") == "idj":
             try:
-                titles = await providers.idj_home_titles(src, limit=200)
+                titles = await providers.idj_home_quick(
+                    src, limit=200, wait=_CATALOG_WINDOW_WAIT)
                 n = len(titles)
             except Exception:
                 n = 0

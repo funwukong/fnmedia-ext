@@ -1977,6 +1977,7 @@ async def ext_source_export():
         "version": 2, "sources": out, "idj_sources": idj}}
 
 
+# >>> PRIVATE:IDJ
 @admin_router.post("/v/api/ext/source/import-idj")
 async def ext_import_idj(request: Request):
     """导入 idj1 插件订阅或 .idjplugin 整包。"""
@@ -2036,6 +2037,7 @@ async def ext_idj_remote_remove(request: Request):
     return {"code": 0, "msg": "", "data": {"ok": True}}
 
 
+# <<< PRIVATE:IDJ
 @admin_router.post("/v/api/ext/source/import-file")
 async def ext_source_import_file(request: Request):
     """从导出的 JSON（或含 sources 数组的兼容结构）批量导入纯 CMS 源。
