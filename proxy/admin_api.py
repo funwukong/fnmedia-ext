@@ -1509,7 +1509,7 @@ async def ext_source_standalone(request: Request):
     on = bool(body.get("standalone"))
     target = next((s for s in config.all_sources() if s["id"] == sid), None)
     # >>> PRIVATE:DDUO
-    if features.DDUO and target and target.get("xsrc"):
+    if features.DDUO and target and target.get("xsrc") and target.get("kind") != "idj":
         return JSONResponse({"code": 400, "msg": "多多影视为非标准源，不支持独立媒体库"},
                             status_code=400)
     # <<< PRIVATE:DDUO
@@ -1957,17 +1957,83 @@ async def ext_source_export():
     不含 id/内置标记，便于跨设备导入；jar/小雅等不属本页范围）。"""
     from app import app, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     out = []
+    idj = []
     for s in config.all_sources():
+        if str(s.get("kind") or "") == "idj":
+            idj.append({k: s.get(k) for k in (
+                "id", "name", "api", "kind", "enabled", "standalone",
+                "_script_key", "type", "adult", "permissions", "settings")
+                if k in s})
+            continue
         if not _is_pure_cms(s):
             continue
         out.append({
-            "name": s.get("name", ""),
-            "api": s.get("api", ""),
+            "name": s.get("name", ""), "api": s.get("api", ""),
             "enabled": bool(s.get("enabled", True)),
             "standalone": bool(s.get("standalone", False)),
             "loose_filter": bool(s.get("loose_filter", False)),
         })
-    return {"code": 0, "msg": "", "data": {"version": 1, "sources": out}}
+    return {"code": 0, "msg": "", "data": {
+        "version": 2, "sources": out, "idj_sources": idj}}
+
+
+@admin_router.post("/v/api/ext/source/import-idj")
+async def ext_import_idj(request: Request):
+    """导入 idj1 插件订阅或 .idjplugin 整包。"""
+    from app import _AGG_CACHE, _schedule_routes_refresh, _search_cache
+    import idj as idjmod
+    body = await request.json()
+    try:
+        if body.get("url"):
+            res = idjmod.import_subscription(str(body["url"]).strip())
+        elif body.get("text"):
+            text = str(body["text"])
+            if text.lstrip().startswith("{"):
+                obj = json.loads(text)
+                if isinstance(obj, dict) and "plugins" in obj:
+                    res = idjmod.import_subscription("", text=text)
+                else:
+                    res = {"items": idjmod.import_bundle(text)}
+            else:
+                res = idjmod.import_subscription("", text=text)
+        else:
+            return JSONResponse({"code": 400, "msg": "需提供 url 或 text"}, status_code=400)
+        rows = idjmod.remote_sources()
+        result = config.import_idj_sources(rows)
+        _search_cache.clear(); _AGG_CACHE.clear(); _schedule_routes_refresh()
+        return {"code": 0, "msg": "", "data": {"import": res, "sources": result}}
+    except Exception as exc:
+        _log.debug("ext_import_idj failed", exc_info=True)
+        return JSONResponse({"code": 502, "msg": f"idj 导入失败：{type(exc).__name__}: {exc}"}, status_code=502)
+
+
+@admin_router.get("/v/api/ext/idj/status")
+async def ext_idj_status():
+    """已安装 idj1 插件列表（含未启用），供管理页展示/启停。"""
+    import idj as _idjmod
+    return {"code": 0, "msg": "", "data": {"plugins": _idjmod.remote_status()}}
+
+
+@admin_router.post("/v/api/ext/idj/remote-toggle")
+async def ext_idj_remote_toggle(request: Request):
+    body = await request.json() or {}
+    import idj as _idjmod
+    if not _idjmod.set_remote_enabled(str(body.get("key") or ""), bool(body.get("enabled"))):
+        return JSONResponse({"code": 400, "msg": "未知插件或脚本未就绪"}, status_code=400)
+    from app import _schedule_routes_refresh  # noqa: E402
+    _schedule_routes_refresh()
+    return {"code": 0, "msg": "", "data": {"ok": True}}
+
+
+@admin_router.post("/v/api/ext/idj/remote-remove")
+async def ext_idj_remote_remove(request: Request):
+    body = await request.json() or {}
+    import idj as _idjmod
+    if not _idjmod.remove_remote(str(body.get("key") or "")):
+        return JSONResponse({"code": 400, "msg": "未知插件"}, status_code=400)
+    from app import _schedule_routes_refresh  # noqa: E402
+    _schedule_routes_refresh()
+    return {"code": 0, "msg": "", "data": {"ok": True}}
 
 
 @admin_router.post("/v/api/ext/source/import-file")
@@ -1979,10 +2045,17 @@ async def ext_source_import_file(request: Request):
     raw = body.get("sources")
     if raw is None and isinstance(body.get("data"), dict):
         raw = body["data"].get("sources")
+    idj_raw = body.get("idj_sources")
+    if idj_raw is None and isinstance(body.get("data"), dict):
+        idj_raw = body["data"].get("idj_sources")
     if not isinstance(raw, list):
         return JSONResponse({"code": 400, "msg": "JSON 需含 sources 数组"},
                             status_code=400)
     added, skipped, noncms = 0, 0, 0
+    idj_report = {"candidates": 0, "added": 0, "updated": 0, "added_names": []}
+    if isinstance(idj_raw, list) and idj_raw:
+        idj_report = config.import_idj_sources(
+            [x for x in idj_raw if isinstance(x, dict)])
     for it in raw:
         if not isinstance(it, dict):
             continue
@@ -2012,10 +2085,11 @@ async def ext_source_import_file(request: Request):
         else:
             skipped += 1
     _search_cache.clear(); _AGG_CACHE.clear()
-    if added:
+    if added or idj_report.get("added") or idj_report.get("updated"):
         _schedule_routes_refresh()
     return {"code": 0, "msg": "", "data": {"added": added, "skipped": skipped,
-                                            "ignored_noncms": noncms}}
+                                            "ignored_noncms": noncms,
+                                            "idj": idj_report}}
 
 
 @admin_router.post("/v/api/ext/source/update")

@@ -66,6 +66,13 @@ console.error = (...a) => process.stderr.write("[js-err] " + a.map(String).join(
 // globalThis，不受主线程 drpy-core-lite fetch polyfill 影响。
 const { syncRequest } = await import(path.join(HERE, "sync_http.mjs"));
 
+// ---------- idj1 插件宿主 ----------
+let idjHost = null;
+async function ensureIdjHost() {
+  if (!idjHost) idjHost = await import(path.join(HERE, "idj_host.mjs"));
+  return idjHost;
+}
+
 // ---------- 选择器 ----------
 const sel = await import(path.join(HERE, "selectors.mjs"));
 await sel.initSelectors();
@@ -513,6 +520,10 @@ function patchSelectorBase(rec) {
 
 async function handleRequest(req) {
   const site = req.site || {};
+  if (String(site.engine || "").toLowerCase() === "idj" || site.idj) {
+    const ih = await ensureIdjHost();
+    return await ih.handleIdjRequest(req);
+  }
   if (!site.ext && site.ext !== "") throw new Error("site.ext 必填（规则脚本 URL/路径/文本）");
   const rec = await ensureSite(site);
   patchSelectorBase(rec);

@@ -1027,8 +1027,10 @@ async def _pansou_fallback_target(picked: dict):
 async def _resolve_if_needed(picked: dict, request: Request) -> dict:
     """把播放页(/share/<id>)或 302 跳转地址解析成真实媒体地址（原地更新）。"""
 
-    from app import _resolve_dduo_with_fallback, _resolve_drpy, ext_client
+    from app import _resolve_dduo_with_fallback, _resolve_drpy, _resolve_idj, ext_client
     target_mode = playback_mode(picked)
+    if target_mode == "idj":
+        await _resolve_idj(picked)
     # >>> PRIVATE:DRPY
     if features.DRPY and target_mode == "drpy":
         await _resolve_drpy(picked)

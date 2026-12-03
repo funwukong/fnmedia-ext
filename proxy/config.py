@@ -441,6 +441,8 @@ def _normalize_source(source: dict, *, builtin: bool, override: dict | None = No
     out["adult"] = bool(override.get("adult", source.get("adult", False))) if features.ADULT else False
     out["xsrc"] = bool(source.get("xsrc", False)) if features.DDUO else False
     out["drpy"] = bool(source.get("drpy", False)) if features.DRPY else False
+    # idj1 是完整构建能力；保持插件源的 kind/api/script 元数据。
+    out["kind"] = source.get("kind", override.get("kind", ""))
     if out["drpy"]:
         out["xsrc"] = True
     return out
@@ -824,6 +826,39 @@ class Config:
             self._persist(cfg)
             return True, sid
 
+    def import_idj_sources(self, sources: list[dict]) -> dict:
+        """把 idj1 插件源注册进资源站列表，单一事实来源为 config.sources。"""
+        with _LOCK:
+            cfg = self._copy_current()
+            existing = {s["id"] for s in cfg["sources"]}
+            added, updated = [], 0
+            for source in sources:
+                sid = str(source.get("id") or "").strip()
+                if not sid:
+                    continue
+                row = dict(source, id=sid, kind="idj", builtin=False,
+                           standalone=False,
+                           enabled=bool(source.get("enabled", True)))
+                if sid in existing:
+                    for i, old in enumerate(cfg["sources"]):
+                        if old.get("id") == sid:
+                            merged = dict(old)
+                            merged.update({k: v for k, v in row.items()
+                                           if k in ("name", "api", "_script_key",
+                                                    "type", "adult", "permissions",
+                                                    "settings", "kind")})
+                            cfg["sources"][i] = merged
+                            updated += 1
+                            break
+                    continue
+                cfg["sources"].append(row)
+                existing.add(sid)
+                added.append(row.get("name") or sid)
+            if added or updated:
+                self._persist(cfg)
+            return {"candidates": len(sources), "added": len(added),
+                    "added_names": added, "updated": updated}
+
     # 移植上游 v0.2.69（CMS 源导入/导出：/v/api/ext/source/update 的后端）。
     def update_source(self, sid: str, name: str | None = None,
                       api: str | None = None) -> tuple[bool, str]:
@@ -1062,7 +1097,15 @@ class Config:
                     cfg["removed_ids"].append(sid)
             cfg["sources"] = [s for s in cfg["sources"] if s["id"] != sid]
             self._persist(cfg)
-            return True, "ok"
+        if str(target.get("kind") or "") == "idj":
+            try:
+                import idj as _idjmod
+                key = str(target.get("_script_key") or "")
+                if key:
+                    _idjmod.remove_remote(key)
+            except Exception:
+                _log.debug("remove_source idj cleanup failed", exc_info=True)
+        return True, "ok"
 
     def reset_all(self) -> tuple[bool, str]:
         """一键重置：所有设置回到默认，资源站列表清空（只剩内置源）。

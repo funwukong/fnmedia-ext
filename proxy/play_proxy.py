@@ -2344,6 +2344,46 @@ async def _resolve_drpy(picked: dict) -> bool:
 # <<< PRIVATE:DRPY
 
 
+# idj1 插件源播放解析
+def _idj_source_for(picked: dict) -> dict | None:
+    from app import config  # noqa: E402
+    pf = picked.get("play_from", "")
+    sid = pf.split(":", 1)[0] if ":" in pf else pf
+    return next((s for s in config.all_sources()
+                 if s.get("kind") == "idj" and s.get("id") == sid), None)
+
+
+async def _resolve_idj(picked: dict) -> bool:
+    vid = picked.get("url", "")
+    source = _idj_source_for(picked)
+    if not vid or not source:
+        return False
+    try:
+        import idj as _idjmod
+        flag = str(picked.get("line") or picked.get("play_from") or "").strip()
+        res = await asyncio.to_thread(_idjmod.play, source, vid, flag)
+        streams = res.get("streams") if isinstance(res, dict) else res
+        if not isinstance(streams, list):
+            streams = [streams] if isinstance(streams, dict) else []
+        for stream in streams:
+            if not isinstance(stream, dict):
+                continue
+            url = str(stream.get("url") or stream.get("src") or "").strip()
+            if not re.match(r"^https?://", url, re.I):
+                continue
+            if any(stream.get(k) for k in ("proxy", "hlsKey", "segmentDecrypt", "drm", "rewriteHosts")):
+                continue
+            picked["url"] = url
+            picked["idj"] = False
+            picked["headers"] = {k: v for k, v in (stream.get("headers") or {}).items()
+                                  if str(k).lower() in {"user-agent", "referer", "origin"}}
+            picked["m3u8"] = bool(re.search(r"\.m3u8(\?|$)", url, re.I))
+            return True
+    except Exception:
+        _log.debug("_resolve_idj failed", exc_info=True)
+    return False
+
+
 
 def _safe_index(picked: dict) -> int:
     """集序号容错取值：缺失/非数字/负数一律按 0 集处理，绝不抛错。

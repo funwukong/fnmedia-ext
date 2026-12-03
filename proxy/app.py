@@ -170,6 +170,7 @@ ONLINE_PREFIX = "/v/media/online"
 _CHART_DETAIL_WAIT = float(os.environ.get("FNMEDIA_CHART_DETAIL_WAIT", "2.5"))
 # T4 detail must never hold the TV/App detail spinner indefinitely.
 _T4_DETAIL_WAIT = float(os.environ.get("FNMEDIA_T4_DETAIL_WAIT", "12"))
+_IDJ_DETAIL_WAIT = float(os.environ.get("FNMEDIA_IDJ_DETAIL_WAIT", "12"))
 _CHART_PLAY_WAIT = float(os.environ.get("FNMEDIA_CHART_PLAY_WAIT", "12"))
 
 # ------------------------------------------------------------------ DNS 缓存
@@ -3392,6 +3393,22 @@ async def mediadb_list(request: Request):
         # 3) 单源独立媒体库（用户在管理页为某个源勾选“作为独立媒体库”）
         for s in standalone_sources_active():
             scope = s["id"]
+            if str(s.get("kind") or "") == "idj":
+                try:
+                    ps = [t.poster for t in await providers.idj_home_titles(s, limit=12)
+                          if t.poster][:8]
+                except Exception:
+                    _log.debug("mediadb idj poster failed: scope=%s", scope,
+                               exc_info=True)
+                    ps = []
+                inserts.append({
+                    "guid": standalone_lib_guid(scope),
+                    "title": standalone_lib_name(s),
+                    "poster": ps[0] if ps else "", "posters": ps,
+                    "category": "Mix", "view_type": 0, "poster_type": 0,
+                    "refresh_disabled": True,
+                })
+                continue
             if not catalog.standalone_available(scope):
                 # 用户显式启用的独立库不能因重启或一次路由探测失败而消失；
                 # 后台重建路由，当前先展示空海报卡片。
@@ -3667,6 +3684,23 @@ async def mdb_detail(guid: str, request: Request):
     sscope = standalone_source_of(guid)
     if sscope and any(s["id"] == sscope for s in standalone_sources_active()):
         src = next((s for s in config.all_sources() if s["id"] == sscope), {})
+        if str(src.get("kind") or "") == "idj":
+            try:
+                titles = await providers.idj_home_titles(src, limit=12)
+                posters = [inj._poster(t.poster) for t in titles if t.poster][:8]
+            except Exception:
+                posters = []
+            payload = {
+                "guid": guid, "name": standalone_lib_name(src),
+                "category": "Mix", "dir_list": [], "lan": "zh-CN",
+                "auto_scrap_subtitle": 0, "include_adult": False,
+                "subtitle_lan": "zh-CN", "poster": posters[0] if posters else "",
+                "poster_type": 0, "posters": posters, "view_type": 0,
+                "last_update_time": 0, "sort_num": 0,
+                "auto_progress_thumb": 0, "skip_filesize": 0,
+                "prefer_local_nfo": 0, "refresh_disabled": True,
+            }
+            return JSONResponse({"code": 0, "msg": "", "data": payload})
         posters = []
         try:
             ps: list[str] = []
@@ -4538,17 +4572,23 @@ def _record_item_guid(body: dict) -> str:
     return cands[0] if cands else ""
 
 
-@app.post("/v/api/v1/item/list")
+@app.api_route("/v/api/v1/item/list", methods=["GET", "POST"])
 async def item_list(request: Request):
-    raw = await request.body()
-    try:
-        body = json.loads(raw or b"{}")
-    except ValueError:
-        _log.debug("item_list failed", exc_info=True)
-        body = {}
-    aguid = body.get("ancestor_guid") or body.get("parent_guid") or body.get("guid")
+    # TV/App 用 POST JSON；电脑 Web 用 GET query。两种形状都必须在本地接管
+    # 虚拟库，否则 GET 会落到官方后端，虚拟 guid 被判不存在后前端显示网络异常。
+    if request.method == "GET":
+        body = dict(request.query_params)
+    else:
+        raw = await request.body()
+        try:
+            body = json.loads(raw or b"{}")
+        except ValueError:
+            _log.debug("item_list failed", exc_info=True)
+            body = {}
+    aguid = (body.get("ancestor_guid") or body.get("parent_guid")
+             or body.get("parent") or body.get("guid"))
     client = _client_of(request)
-    parent = body.get("parent_guid") or aguid
+    parent = body.get("parent_guid") or body.get("parent") or aguid
 
     # —— 媒体库可见权限 ——：子账号无权限 / 被隐藏的虚拟库直接透传官方
     # （官方不认识该 guid → 库不存在）。T4 内部节点按 T4 选片库计。
@@ -4645,6 +4685,32 @@ async def item_list(request: Request):
             any(s["id"] == sscope for s in standalone_sources_active()):
         src = next((s for s in config.all_sources() if s["id"] == sscope), {})
         lib_name = standalone_lib_name(src)
+        if str(src.get("kind") or "") == "idj":
+            try:
+                titles = await providers.idj_home_titles(src, limit=200)
+                rows = []
+                page = max(1, int(body.get("page") or body.get("page_index") or 1))
+                page_size = max(1, min(int(body.get("page_size") or 22), 100))
+                start = (page - 1) * page_size
+                for b in titles[start:start + page_size]:
+                    row = inj.search_item(b)
+                    row["ancestor_guid"] = aguid
+                    row["ancestor_name"] = lib_name
+                    row["ancestor_category"] = "Mix"
+                    row["video_guid"] = video_guid(b["guid"])
+                    _apply_marks(row)
+                    rows.append(_vod_directory_card(row))
+                rows = clientmod.normalize_cards(rows, client)
+                return JSONResponse({"code": 0, "msg": "", "data": {
+                    "mdb_name": lib_name, "mdb_category": "Mix", "top_dir": "",
+                    "dir": "", "total": len(titles), "list": rows,
+                    "jump_list": None}})
+            except Exception:
+                _log.debug("idj standalone browse failed: scope=%s", sscope,
+                           exc_info=True)
+                return JSONResponse({"code": 0, "msg": "", "data": {
+                    "mdb_name": lib_name, "mdb_category": "Mix", "top_dir": "",
+                    "dir": "", "total": 0, "list": [], "jump_list": None}})
         if not catalog.standalone_available(sscope):
             if catalog.routes_stale() and not catalog._refreshing:
                 asyncio.create_task(
@@ -4869,6 +4935,36 @@ async def _load_t4_detail(guid: str, request: Request):
     return None
 
 
+async def _load_idj_detail(guid: str) -> bool:
+    """懒加载 idj 搜索占位卡的真实分集。"""
+    brief = store.get_title_by_guid(guid)
+    if not brief:
+        return False
+    loc = brief.get("locator") or {}
+    if loc.get("kind") != "idj":
+        return False
+    if loc.get("loaded_at"):
+        return True
+    source_id, vid = loc.get("source_id") or "", loc.get("vod_id") or ""
+    src = next((s for s in config.all_sources() if s.get("id") == source_id), None)
+    if not src or not vid:
+        return False
+    try:
+        import idj as _idjmod
+        res = await asyncio.wait_for(
+            asyncio.to_thread(_idjmod.detail, src, vid), timeout=_IDJ_DETAIL_WAIT)
+        title = providers._idj_map_detail(
+            src, res.get("result") if isinstance(res, dict) else res,
+            fallback_id=vid)
+        if title is None or not title.sources:
+            return False
+        store.replace_t4_detail(guid, title)
+        return True
+    except Exception:
+        _log.debug("_load_idj_detail failed: guid=%s", guid, exc_info=True)
+        return False
+
+
 def _t4_media_url(request: Request, mg: str, **params) -> str:
     # Native STRM players consume this URL without the browser's origin resolution.
     scheme = request.headers.get("x-forwarded-proto", "").split(",")[0].strip()
@@ -4998,6 +5094,20 @@ async def item_detail(guid: str, request: Request):
     if sscope is not None and \
             any(s["id"] == sscope for s in standalone_sources_active()):
         src = next((s for s in config.all_sources() if s["id"] == sscope), {})
+        if str(src.get("kind") or "") == "idj":
+            try:
+                titles = await providers.idj_home_titles(src, limit=200)
+                n = len(titles)
+            except Exception:
+                n = 0
+            data = inj._base_item(
+                guid=guid, type="MediaDB", title=standalone_lib_name(src),
+                can_play=1, number_of_episodes=n, local_number_of_episodes=n,
+                ancestor_guid="", ancestor_name="", ancestor_category="",
+                poster="", logic_type=0)
+            data["play_item_guid"] = ""
+            data["play_error"] = ""
+            return JSONResponse({"code": 0, "msg": "", "data": data})
         _pool = list(catalogmod.CATALOG_CATEGORIES)
         if catalogmod._welfare_on() and src.get("adult"):
             _pool = _pool + [(catalogmod.ADULT_CAT, "", "")]
@@ -5226,6 +5336,9 @@ async def item_detail(guid: str, request: Request):
     brief = store.get_title_by_guid(guid)
     if not brief:
         return await forward_upstream(request)
+    if (brief.get("locator") or {}).get("kind") == "idj" and not (brief.get("locator") or {}).get("loaded_at"):
+        await _load_idj_detail(guid)
+        brief = store.get_title_by_guid(guid) or brief
     if not _brief_viewable(request, brief):
         return JSONResponse({"code": -6, "msg": "此媒体库不存在", "data": None})
     data = inj.detail_item(brief)
@@ -5300,6 +5413,9 @@ async def season_list_route(guid: str, request: Request):
     brief = store.get_title_by_guid(guid)
     if not brief:
         return await forward_upstream(request)
+    if (brief.get("locator") or {}).get("kind") == "idj" and not (brief.get("locator") or {}).get("loaded_at"):
+        await _load_idj_detail(guid)
+        brief = store.get_title_by_guid(guid) or brief
     if not inj.is_tv(brief):
         return await forward_upstream(request)
     client = _client_of(request)
@@ -5473,6 +5589,8 @@ from play_proxy import (  # noqa: E402
     _drpy_source_for,
     _resolve_drpy,
     _safe_index,
+    _idj_source_for,
+    _resolve_idj,
 )
 app.router.routes.extend(play_router.routes)
 
