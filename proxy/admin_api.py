@@ -2004,7 +2004,7 @@ async def ext_import_idj(request: Request):
         else:
             return JSONResponse({"code": 400, "msg": "需提供 url 或 text"}, status_code=400)
         rows = idjmod.remote_sources()
-        result = config.import_idj_sources(rows)
+        result = cfgmod.config.import_idj_sources(rows)
         _search_cache.clear(); _AGG_CACHE.clear(); _schedule_routes_refresh()
         return {"code": 0, "msg": "", "data": {"import": res, "sources": result}}
     except Exception as exc:
