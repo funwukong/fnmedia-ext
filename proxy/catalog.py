@@ -219,7 +219,11 @@ _SPORTS_KW = ("体育", "足球", "篮球", "赛事", "乒乓", "网球", "排�
               "羽毛球", "田径", "拳击", "格斗", "斯诺克", "高尔夫", "赛车", "运动")
 _LIVE_KW = ("直播", "现场直播", "电视直播")
 _KIDS_KW = ("少儿", "儿童", "儿歌", "幼儿", "亲子", "童话")
-_EDUCATION_KW = ("两性课堂", "采集教程", "科普学习", "教育学习")
+_EDUCATION_KW = ("两性课堂", "采集教程", "科普学习", "教育学习",
+                 # 库名同名词：资源站叶子分类就叫“教育”时，原来命中不到
+                 # 任何 _EDUCATION_KW，被 _ADULT_KW 的兜底轨吸进伦理片库，
+                 # 教育库建不出路由（真机：网页端教育库为空）。
+                 "教育", "教学", "培训", "公开课", "网课")
 _OPERA_KW = ("戏曲", "京剧", "越剧", "黄梅戏", "豫剧", "评剧", "昆曲",
              "秦腔", "川剧", "粤剧", "二人转", "沪剧", "淮剧")
 _MUSIC_KW = ("mv", "音乐", "演唱会", "音乐会", "音乐节", "音乐现场", "音综", "打歌")
@@ -240,8 +244,15 @@ _ADULT_KW = ("福利", "伦理", "情色", "午夜", "写真", "里番", "成人
 _JP_ADULT_KW = ("日本无码", "日本有码", "中字无码", "中字有码",
                 "JAV视频", "JAV视频中字", "JAV自拍", "有码字幕", "视频一区",
                 "视频二区", "视频三区", "视频四区", "留学生", "素人搭讪", "女优明星",
-                "日本AV", "中文字幕", "水果派解说")
-_EUROPE_ADULT_KW = ("欧美无码", "欧美性爱", "欧美情色", "欧美三级", "欧美AV", "欧美色情", "欧美成人")
+                "日本AV", "中文字幕", "水果派解说",
+                # 库名同名词：资源站叶子分类就叫“日韩成人”时，
+                # 原来只命中 _ADULT_KW 的“成人”，会被吸进伦理片库，
+                # 日韩成人库永远建不出路由（真机：网页端该库为空）。
+                "日韩成人", "日韩无码", "日韩有码", "日韩三级")
+_EUROPE_ADULT_KW = ("欧美无码", "欧美性爱", "欧美情色", "欧美三级", "欧美AV",
+                    "欧美色情", "欧美成人",
+                    # 同上：叶子分类名就叫“欧美专区”时须单独成库。
+                    "欧美专区", "欧美视频", "欧美三级专区")
 _DOMESTIC_KW = ("国产专区", "写真热舞", "抖阴视频", "国产视频", "美女写真", "国产伦理",
                 "国产偷拍", "国产户外", "国产探花", "国产自拍", "网友自拍", "酒店探花",
                 "国产传媒", "麻豆传媒", "精东影业", "葫芦影业", "91制片厂", "SA传媒",
@@ -249,7 +260,10 @@ _DOMESTIC_KW = ("国产专区", "写真热舞", "抖阴视频", "国产视频", 
                 "星空无限传媒", "果冻传媒", "渡边传媒", "爱神传媒", "爱豆传媒", "皇家华人",
                 "蜜桃传媒", "蜜桃影像传媒", "起点传媒", "香蕉传媒", "国产主播", "台湾swag",
                 "网红主播", "主播秀色", "主播视讯", "福利姬", "福利片", "国产精品",
-                "国产专题", "国产丝袜", "国产人妻", "国产系列")
+                "国产专题", "国产丝袜", "国产人妻", "国产系列",
+                # 库名同名词：“国产系列/国产成人”叶子分类须留在国产系列库，
+                # 不能被 _ADULT_KW 的“成人”抢走。
+                "国产成人", "国产专区系列")
 _BAN_CATEGORIES = frozenset({"乱伦原创", "乱伦系列", "兄妹姐弟", "公媳乱伦", "叔嫂乱伦",
     "国产乱伦", "家庭乱伦", "岳父岳母", "母子乱伦", "父女乱伦", "真实乱伦", "黑人专区",
     "特殊嗜好", "男同GAY", "SM重口", "同性恋", "国产SM", "鸡教练", "黑椒盖饭",
@@ -561,6 +575,8 @@ class Catalog:
         self._dense: dict[str, list[dict]] = {}
         self._scanned_page: dict[str, int] = {}
         self._dense_count: dict[str, int] = {}
+        # "scope:cat" -> get_window 单飞锁（见 get_window 的 _window_lock）
+        self._window_locks: dict[str, asyncio.Lock] = {}
         # (sid, cat) -> [备用叶子 route...]（首选分类探测失败时 rescue 得到）
         self._fallbacks: dict[tuple[str, str], list[dict]] = {}
         # 内存工人 3：单源独立库交错 merged 缓存。
@@ -594,6 +610,7 @@ class Catalog:
             self._dense.clear()
             self._scanned_page.clear()
             self._dense_count.clear()
+            self._window_locks.clear()
             self._fallbacks.clear()
             self._subcat_pc.clear()
             self._standalone_cache.clear()
@@ -1364,17 +1381,35 @@ class Catalog:
 
     async def get_window(self, cat: str, offset: int, limit: int,
                          scope: str = AGG_SCOPE) -> list[dict]:
-        """按“去重后的全局偏移”取一窗 brief，自动顺序跨 CMS 页，密集无重复。"""
+        """按“去重后的全局偏移”取一窗 brief，自动顺序跨 CMS 页，密集无重复。
+
+        调用方可能用 wait_for/shield 加等待上限：超时取消后同一 (scope, cat)
+        的下一次请求必须能接着翻，而不是把游标/空页计数半途改坏。
+        """
         offset = max(0, int(offset))
         limit = max(1, min(int(limit), 100))
         sk = self._scope_key(scope, cat)
         generation = self._cache_generation
-        dense = self._dense.setdefault(sk, [])
+        # 注意：不要在这里 setdefault 建键——reset() 之后会把 _dense 清空，
+        # 这里新建的空键会让 reset 语义（_dense == {}）失效。
+        dense = self._dense.get(sk) or []
         if len(dense) < offset + limit:
-            await self._extend_dense(scope, cat, offset + limit)
+            # 同一 (scope, cat) 单飞：网页端超时后继续刷新、TV/App 同时进库
+            # 时，不要让两个协程同时写 _dense/_scanned_page/_seen_guids。
+            async with self._window_lock(sk):
+                cur = self._dense.get(sk) or []
+                if len(cur) < offset + limit:
+                    await self._extend_dense(scope, cat, offset + limit)
+            dense = self._dense.get(sk) or []
         if generation != self._cache_generation:
             return []
         return dense[offset:offset + limit]
+
+    def _window_lock(self, sk: str) -> asyncio.Lock:
+        lock = self._window_locks.get(sk)
+        if lock is None:
+            lock = self._window_locks[sk] = asyncio.Lock()
+        return lock
 
     async def get_page(self, cat: str, page: int, scope: str = AGG_SCOPE) -> list[dict]:
         """取某作用域某大类第 page 页（1 起）的可播放 brief 列表（已入库）。"""

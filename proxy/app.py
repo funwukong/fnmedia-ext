@@ -375,9 +375,15 @@ def standalone_source_of(lib_guid: str, _ctx=None) -> str | None:
         return _ctx._standalone_map().get(lib_guid)
     if not lib_guid:
         return None
-    for s in config.all_sources():
-        if standalone_lib_guid(s["id"]) == lib_guid:
-            return s["id"]
+    try:
+        for s in config.all_sources():
+            if standalone_lib_guid(s["id"]) == lib_guid:
+                return s["id"]
+    except Exception:  # noqa: BLE001
+        # 源配置读取失败（文件损坏/权限）不能让列表接口 500；按非独立库处理，
+        # 后续虚拟库分支仍可正常出数。
+        _log.debug("standalone_source_of failed: guid=%s", lib_guid,
+                   exc_info=True)
     return None
 
 
@@ -850,6 +856,12 @@ def _pick_folder_brief(title: str, want_year: str, briefs: list[dict]) -> dict |
 # 窗口放宽到 25s 的改动不采纳（用户定：默认仍为 8.0）。
 # _FOLDER_BIND_WAIT 保留为默认值常量；其余常量与上游一致。
 _FOLDER_BIND_WAIT = 8.0
+# 海量库首翻（分类深翻）的等待上限（秒）。首翻要顺序跨源抓页，慢源多时
+# 10~20s；电脑浏览器（网页端）的网关等不到就把整页显示成“网络异常，请检查后重试”，
+# 而 TV/App 有更长的加载态并会自行重试，所以同一后端只有网页端报错。
+# 给首屏一个有界等待：超时先回同构空墙（code=0、list=[]），翻页任务继续在后台跑，
+# 用户刷新/滚动第二次就命中缓存。取值 6s：够慢源出一页，也不至于让网关先超时。
+_CATALOG_WINDOW_WAIT = 6.0
 _FOLDER_FAST_SOFT = 2.0
 # 快源搜索的硬超时（wait_for 上限）：并发争用时快源可能 1.5s+ 才返回，给 4s 防止
 # 本来能命中的搜索被短超时截断。正常情况下提前返回参数会让它在 ~0.5s 就收手。
@@ -1640,6 +1652,16 @@ async def _access(request: Request, call_next):
         _marks_tokens = None
     try:
         resp = await call_next(request)
+    except Exception as exc:  # noqa: BLE001
+        # 虚拟库路由内部异常（分类表为空、子类页数换算、海报 token 等）以前
+        # 直接冒泡成 HTTP 500；网页端把 500 统一显示成“网络异常，请检查后重试”
+        # （TV/App 会显示库内空态或自行重试，所以只有网页端整页崩）。
+        # 这里收敛为同构 code=-1 JSON（HTTP 200），页面能正常渲染提示。
+        if not _pth.startswith(_SAFE_ERROR_PATHS):
+            raise
+        _log.warning("virtual library handler failed: %s %s err=%s",
+                     request.method, _pth, exc)
+        resp = JSONResponse(_safe_error_payload(_pth), status_code=200)
     finally:
         if _hist_tokens is not None:
             histmod.reset_current_user(_hist_tokens)
@@ -1683,6 +1705,38 @@ _LIVE_STAGES = [
 _LIVE_MERGE_PATHS = {"/v/api/v1/mediadb/list", "/v/api/v1/mediadb/sum",
                      "/v/api/v1/search/list",
                      "/v/api/v1/favorite/list", "/v/api/v1/play/list"}
+
+# 虚拟库接口的错误兜底：这些路径一旦抛异常，飞牛网页端只会显示
+# “网络异常，请检查后重试”（TV/App 会显示库内空态或自行重试）。把未捕获
+# 异常收敛成同构 code=-1 JSON（HTTP 200），既保留可读原因，也不让整页崩掉。
+_SAFE_ERROR_PATHS = ("/v/api/v1/mediadb/", "/v/api/v1/item/",
+                     "/v/api/v1/mdb/", "/v/api/v1/search/")
+
+
+def _empty_item_list_payload(title: str = "在线片库",
+                             category: str = "Mix",
+                             dir_guid: str = "") -> dict:
+    """同构空海报墙：分类深翻/绑定超时时先给客户端可渲染的空目录。"""
+    return {"mdb_name": title, "mdb_category": category, "top_dir": "",
+            "dir": dir_guid, "total": 0, "list": [], "jump_list": None}
+
+
+def _safe_error_payload(path: str) -> dict:
+    msg = "在线片库暂时不可用，请稍后重新进入"
+    if path.startswith("/v/api/v1/item/list"):
+        return {"code": -1, "msg": msg, "data": _empty_item_list_payload()}
+    return {"code": -1, "msg": msg, "data": None}
+
+
+# 网页端有界等待超时后仍在跑的翻页任务：强引用 + 完成即丢弃。
+# asyncio 只对 Task 持弱引用，不登记的话可能被 GC 中途收走，
+# 页缓存/游标就白翻了。
+_DETACHED_WINDOW_TASKS: set = set()
+
+
+def _keep_window_task(task) -> None:
+    _DETACHED_WINDOW_TASKS.add(task)
+    task.add_done_callback(_DETACHED_WINDOW_TASKS.discard)
 
 
 def _live_stage(p: str):
@@ -2703,7 +2757,34 @@ async def _catalog_subcat_list(cat: str, genre: str, body: dict, client,
         else (page - 1) * page_size
     total = catalog.total(vcat)
     offset = max(0, min(offset, total))
-    briefs = await catalog.get_window(vcat, offset, page_size)
+    # 分类深翻首次进入要顺序跨源抓页，慢源多时 10~20s；网页端网关等不到
+    # 就统一回“网络异常”（TV/App 有更长的加载态与重试）。给首屏一个有界
+    # 等待，超时先回同构空墙并让后台继续翻页，下次刷新/滚动即命中缓存。
+    # 关键：翻页协程必须 create_task 后 shield——直接 wait_for 超时会
+    # cancel get_window，把它内部已经拉到的页缓存/游标一起取消掉，
+    # 空墙后客户端再刷还是冷启动，等于永远翻不出数据。
+    _window_task = asyncio.ensure_future(
+        catalog.get_window(vcat, offset, page_size))
+    _keep_window_task(_window_task)
+    try:
+        briefs = await asyncio.wait_for(
+            asyncio.shield(_window_task), timeout=_CATALOG_WINDOW_WAIT)
+    except asyncio.TimeoutError:
+        _log.warning("catalog subcat window timeout: cat=%s genre=%s",
+                     cat, genre)
+        briefs = []
+    except asyncio.CancelledError:
+        # 客户端断开时框架会取消整个请求处理链；翻页任务要继续跑完，
+        # 把页缓存/游标留给用户重新打开。
+        if not _window_task.done():
+            _keep_window_task(_window_task)
+        raise
+    except Exception:  # noqa: BLE001
+        # 子类页数换算/分类表缓存异常同样只影响这一页：空墙 + 日志，
+        # 由后台刷新补齐，不让网页端整页 500。
+        _log.warning("catalog subcat window failed: cat=%s genre=%s",
+                     cat, genre, exc_info=True)
+        briefs = []
     total = catalog.total(vcat)
     rows = _catalog_filter(
         [_catalog_subcat_card(b, cat, genre) for b in briefs], body)
@@ -2734,7 +2815,8 @@ def _catalog_subcat_detail(cat: str, genre: str, client) -> JSONResponse | None:
         ancestor_guid=lib_guid,
         ancestor_name=catalogmod.catalog_title(cat),
         ancestor_category=catalogmod.catalog_mdb(cat),
-        can_play=0, play_item_guid="", play_error="", status="1")
+        can_play=0, play_item_guid="", play_error="", status="1",
+        path="", file_name="", video_guid="", runtime=0, season_number=0)
     row["posters"] = posters
     row["overview"] = ""
     return JSONResponse({"code": 0, "msg": "", "data":
@@ -2860,9 +2942,33 @@ class _ViewerCtx:
         """虚拟库 guid → 稳定库键（查表版 _vkey_for_guid，带 memo）。"""
         if not guid:
             return None
+        # 媒体库根 guid 是固定常量：先查表，避免任何配置读取
+        # （配置异常时 _vkey_for_guid_uncached 会抛错，把列表接口打成 500）。
+        if guid in CHART_LIB_GUIDS.values() or \
+                guid in CATALOG_LIB_GUIDS.values() or \
+                guid == T4_LIB_GUID or \
+                guid in (HOT_LEGACY_GUID, *HOT_LIB_GUIDS.values()):
+            key = vlibsmod.key_of_guid(_canonical_lib_guid(guid))
+            if key:
+                self._vkey_memo[guid] = key
+                return key
         if guid in self._vkey_memo:
             return self._vkey_memo[guid]
-        key = self._vkey_for_guid_uncached(guid)
+        # 文件夹/线路复合 guid 是插件自造前缀，不可能是虚拟库根，
+        # 直接放行，省掉整条配置反查链（红果集 guid 同理，但其库根
+        # 仍是虚拟库，必须留在下面的反查里）。
+        if guid.startswith((_LINE_FOLDER_PREFIX, _LINE_ITEM_PREFIX,
+                            _LINE_SEASON_PREFIX, _CAT_FOLDER_PREFIX,
+                            "hgdj-ep:", "hgdj-season:", "hgdj-mg:")):
+            self._vkey_memo[guid] = None
+            return None
+        try:
+            key = self._vkey_for_guid_uncached(guid)
+        except Exception:  # noqa: BLE001
+            # 反查表构建失败（源配置缺失/损坏）不能让整个列表接口 500：
+            # 按“非虚拟库”放行，与 fail-open 默认一致。
+            _log.debug("vkey_for_guid failed: guid=%s", guid, exc_info=True)
+            key = None
         self._vkey_memo[guid] = key
         return key
 
@@ -3835,7 +3941,8 @@ def _catalog_subcat_cards(cat: str) -> list[dict]:
             title=genre, poster=posters[0] if posters else "",
             ancestor_guid=lib_guid, ancestor_name=mdb_name,
             ancestor_category=mdb_cat, can_play=0, play_item_guid="",
-            play_error="", status="1")
+            play_error="", status="1", path="", file_name="",
+            video_guid="", runtime=0, season_number=0)
         row["posters"] = posters
         out.append(row)
     return out
@@ -3867,6 +3974,14 @@ def _vod_directory_card(row: dict) -> dict:
     row["play_item_guid"] = ""
     row["play_error"] = ""
     row["ancestor_category"] = "Mix"
+    # 纯目录身份：文件夹节点不承载文件/视频信息。此前保留 video_guid/path/
+    # file_name/runtime 时，网页端会先按“视频”身份解析（拿 video_guid 找详情、
+    # 按 file_name 拼播放），解析不到就整页报错；TV/App 会回落成目录。
+    # 与 T4 目录节点保持一致：这些字段一律留空。
+    row["path"] = ""
+    row["file_name"] = ""
+    row["video_guid"] = ""
+    row["runtime"] = 0
     row["number_of_episodes"] = 0
     row["number_of_seasons"] = 0
     row["local_number_of_episodes"] = 0
@@ -4080,6 +4195,21 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
     # 绑定缓存与在途任务，重新触发全网搜索绑定。用于「刷出空白/加载中」时手动
     # 强制刷新出资源。
     _force = str(body.get("refresh") or body.get("force") or "") in ("1", "true", "yes")
+    lib = (body.get("ancestor_guid") or "").strip()
+    lib_cat = CATALOG_GUID_CAT.get(lib)
+    if lib_cat is not None and not _force:
+        # 海量库首屏由二次请求把整批影片包装成线路文件夹（guid 里已带原片 guid）。
+        # 首次进入时原片可能还没落 store：同步等待按片名绑定最多 8s，网页端网关
+        # 等不到就回“网络异常”。这里先返回同构空墙，绑定转后台单飞，下次刷新即出线路。
+        _bound = store.get_title_by_guid(parent)
+        if not (_bound and _bound.get("lines")):
+            prefetch_folder_binding(_line_folder_guid(parent))
+            title = (_folder_title_hint(parent)
+                     or (catalog.find_brief_by_guid(parent) or {}).get("title")
+                     or "")
+            return JSONResponse({"code": 0, "msg": "", "data":
+                                 _empty_item_list_payload(
+                                     title or "线路", "Movie", parent)})
     if _force:
         try:
             store._titles.pop(parent, None)
@@ -4573,7 +4703,31 @@ async def item_list(request: Request):
             else (page - 1) * page_size
         total = catalog.total(ccat)
         offset = max(0, min(offset, total))
-        briefs = await catalog.get_window(ccat, offset, page_size)
+        # 分类深翻首次进入要顺序跨源抓页，慢源多时 10~20s；网页端网关等不到
+        # 就统一回“网络异常”（TV/App 有更长的加载态与重试）。给首屏一个有界
+        # 等待，超时先回同构空墙并让后台继续翻页，下次刷新/滚动即命中缓存。
+        # 关键：翻页协程必须 create_task 后 shield——直接 wait_for 超时会
+        # cancel get_window，把它内部已经拉到的页缓存/游标一起取消掉，
+        # 空墙后客户端再刷还是冷启动，等于永远翻不出数据。
+        _window_task = asyncio.ensure_future(
+            catalog.get_window(ccat, offset, page_size))
+        _keep_window_task(_window_task)
+        try:
+            briefs = await asyncio.wait_for(
+                asyncio.shield(_window_task), timeout=_CATALOG_WINDOW_WAIT)
+        except asyncio.TimeoutError:
+            _log.warning("catalog window timeout: cat=%s offset=%s", ccat, offset)
+            briefs = []
+        except asyncio.CancelledError:
+            # 客户端断开：翻页任务继续跑完，把页缓存/游标留给用户重新打开。
+            if not _window_task.done():
+                _keep_window_task(_window_task)
+            raise
+        except Exception:  # noqa: BLE001
+            # 分类表/缓存内部异常只影响当前页：回同构空墙，由后台刷新补齐。
+            _log.warning("catalog window failed: cat=%s offset=%s",
+                         ccat, offset, exc_info=True)
+            briefs = []
         # 派生 4K 的总数在翻页后才准（total() 在此场景下返回实际找到的数）；
         # 先按旧总数翻、再按找到的数报，前端才不会对着空库一直翻页。
         total = catalog.total(ccat)
@@ -5758,6 +5912,12 @@ async def _poster_upstream_get(request: Request, url: str,
     （与上游一致，有意保留），成功图只放有界内存缓存。
     地址格式、JPEG 占位、纯透传均不动。
     """
+    # 先拆 @Referer=/@headers= 后缀再抓图：此前只在 _serve_online_poster 里拆，
+    # 这里直接拿带后缀的地址去 GET，资源站海报（带防盗链 Referer）必然 4xx，
+    # 网页端整墙海报全变占位图。后缀头与默认头合并，显式头优先。
+    url, _suffix_headers = _split_poster_suffix(url)
+    if _suffix_headers:
+        extra_headers = {**_suffix_headers, **(extra_headers or {})}
     host = urllib.parse.urlsplit(url).netloc.lower()
     # 部分图床（wsyzy 等）防盗链只认播放站 Referer，直抓/origin Referer 均
     # 403，但提供 CDN 镜像域。命中镜像表（adfilter.mirror_poster_url）时直接

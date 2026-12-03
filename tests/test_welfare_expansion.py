@@ -164,3 +164,57 @@ def test_welfare_switch_default_off():
     import config as configmod
 
     assert configmod.DEFAULTS["welfare_library_enabled"] is False
+
+
+# ---------------------------------------------------------------------------
+# v1.2.14：库名同名词路由缺口（网页端四个库为空的直接原因）
+#
+# 真机现象：网页端打开【日韩成人】【国产系列】【欧美专区】【教育】时提示
+# “网络异常，请检查后重试”（TV/App 正常）。根因不是网关，而是这四个库的
+# 路由建不出来——资源站叶子分类名就叫“日韩成人/国产系列/欧美专区/教育”
+# 时，classify_source_class() 命中不到对应关键词表：
+#   - “日韩成人”“欧美专区”被 _ADULT_KW 的“成人”吸进伦理片库；
+#   - “教育”不在任何表里，落到 adult 兜底轨；
+#   - 分类表建不出该大类的路由 → 该库路由表为空 → 列表接口拿不到条目。
+# 修复：在对应关键词表里补入库名同名词，让它们各归各库。
+# ---------------------------------------------------------------------------
+
+
+def test_library_named_categories_route_to_own_library(monkeypatch):
+    """库名同名词：日韩成人/国产系列/欧美专区/教育 各归各库，不被互抢。"""
+    _welfare_on(monkeypatch)
+    assert classify_source_class("日韩成人", adult_allowed=False) == "jp_adult"
+    assert classify_source_class("国产系列", adult_allowed=False) == "domestic"
+    assert classify_source_class("欧美专区", adult_allowed=False) == "europe_adult"
+    assert classify_source_class("教育", adult_allowed=False) == "ted"
+    # 扩围词：同一语义的不同写法也各归各库
+    assert classify_source_class("日韩无码", adult_allowed=False) == "jp_adult"
+    assert classify_source_class("欧美视频", adult_allowed=False) == "europe_adult"
+    assert classify_source_class("国产成人", adult_allowed=False) == "domestic"
+    assert classify_source_class("教学", adult_allowed=False) == "ted"
+    assert classify_source_class("公开课", adult_allowed=False) == "ted"
+
+
+def test_library_named_categories_hidden_when_welfare_off(monkeypatch):
+    """福利开关关时：成人库名同名词一律不进任何库（合规不变）。"""
+    _welfare_off(monkeypatch)
+    for name in ("日韩成人", "国产系列", "欧美专区", "教育",
+                 "日韩无码", "欧美视频", "国产成人", "教学", "公开课"):
+        assert classify_source_class(name, adult_allowed=False) is None, name
+
+
+def test_mainstream_categories_not_stolen_by_new_keywords(monkeypatch):
+    """新增关键词不得抢走主流分类（回归护栏）。"""
+    _welfare_on(monkeypatch)
+    assert classify_source_class("动作片", adult_allowed=False) == "movie"
+    assert classify_source_class("国产剧", adult_allowed=False) == "tv"
+    assert classify_source_class("动漫", adult_allowed=False) == "anime"
+    assert classify_source_class("综艺", adult_allowed=False) == "variety"
+    assert classify_source_class("纪录片", adult_allowed=False) == "documentary"
+    assert classify_source_class("短剧", adult_allowed=False) == "shortdrama"
+    assert classify_source_class("体育赛事", adult_allowed=False) == "sports"
+    assert classify_source_class("AI漫剧", adult_allowed=False) == "ai_comic"
+    assert classify_source_class("音乐MV", adult_allowed=False) == "music"
+    assert classify_source_class("少儿动画", adult_allowed=False) == "kids"
+    assert classify_source_class("电视直播", adult_allowed=False) == "live"
+    assert classify_source_class("TED演讲", adult_allowed=False) == "ted"
