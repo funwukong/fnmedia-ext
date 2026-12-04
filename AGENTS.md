@@ -309,6 +309,7 @@ python -m pytest tests/test_idj.py -q --basetemp=... -k import
 | 7 | ~~idj 插件脚本存放于应用目录~~ | `state/idj/sub/` | **v1.2.28 已修**：默认落 `state/idj/sub/`，启动自动迁移旧目录，`_site()` 用绝对路径 |
 | 8 | ~~配置导出/备份不含 idj 脚本正文~~ | `admin_api.py` / `config_export.py` | **v1.2.28 已修**：导出 `version:3` + `idj_scripts`（base64），导入/恢复先写脚本再重建 registry |
 | 9 | ~~`_prewarm_catalog` / `status()` 只覆盖常规 15 类~~ | `app.py` / `catalog.py` | **v1.2.28 已修**：预热走 `visible_categories()`，`status()` 同步福利库键 |
+| 10 | ~~TV/App 进入二级分类目录“加载失败”~~ | `client.py` / `app.py` | **v1.2.29 已修**：`normalize_card` 不再给 `Directory` 补 `video_guid`；空墙 `offset=0` 报 `total=0`，`offset>0` 收紧到 offset；父库同子类条目 `cached_subcat()` 即时出墙，后台单飞深翻补齐 |
 
 ## 14. 编码约定
 
@@ -316,6 +317,9 @@ python -m pytest tests/test_idj.py -q --basetemp=... -k import
 - 禁止 `except: pass`；宽捕获必须 `_log.debug(..., exc_info=True)`（有测试计数）。
 - 配置/JSON 落盘一律原子写（`tmp` → `replace`）。
 - 后台任务用 `_managed_task(coro, name=...)` 登记，便于 `/v/api/ext/status` 观察。
+- `type="Directory"` 的节点必须保持 `video_guid=""`、`path=""`、`file_name=""`、
+  `runtime=0`；TV 出口 `normalize_card` 只能给非目录节点补 `video_guid`，否则
+  客户端会按视频身份解析虚拟文件夹并整页报“加载失败”。
 - 大文件（`app.py` 约 28 万字节）改动尽量局部化；跨模块引用用**延迟导入**避免环形依赖。
 - 新增路由 → 同步 `tests/test_app_split.py` 的 `BASELINE_ROUTES` 与路由计数。
 - 新增源类型 → 同步 `providers._source_kind_of()`、`catalog._NON_CMS_KINDS`、`playback_target.mode()`。
@@ -345,6 +349,7 @@ $h = (Get-FileHash -Algorithm SHA256 'fnmedia-ext-1.2.18.fpk').Hash
 | v1.2.26 | 修复 AI成人短剧“一直建库中”：福利父类子类继承 + building 状态 + 关键词大小写 + 恢复 WELFARE_CATS 全集 |
 | v1.2.27 | 修复父类继承复活黑名单类目 + libfilter AI 词表大小写导致的串库 |
 | v1.2.28 | Web “网络异常”根因（getData 本地拦截）+ 路由刷新补跑 + idj 脚本迁 state/导出内嵌 + dense 快照 + 子类同义归并 + 二级库 7 类白名单 + 福利预热/status + 测试顺序污染修复 |
+| v1.2.29 | 修复 TV/App 二级目录“加载失败”：Directory 卡不补 video_guid + 空墙 total 自洽 + cached_subcat 即时出墙/后台深翻 |
 
 ### AI成人短剧库 / 福利库排障要点
 
@@ -355,8 +360,9 @@ $h = (Get-FileHash -Algorithm SHA256 'fnmedia-ext-1.2.18.fpk').Hash
 - 父类继承在 `catalog.resolve_leaf_cat()`；新增福利分类时同步 `_AI_ADULT_KW`/`WELFARE_CATS`/`CATALOG_GUIDS`/`vlibs.CATALOG_CAT_LABEL`/`libfilter._KNOWN_CATALOG_CATS`。
 - `ai_adult` guid 固定 `87fb57b7264f44867010a19fac71d9e4`（官方 1.2.19+ 同值），改它会让客户端旧库卡变孤儿。
 
-验证结论：全量 `1653 passed / 3 skipped / 5 failed`（5 个为 §12 的既有顺序污染，基线上同样失败）；
-真实订阅导入 42 个插件、过滤 8 个小说/音乐站点、0 失败。
+验证结论（v1.2.29）：全量 `1674 passed / 3 skipped / 0 failed`（Windows 必须带
+`--basetemp`，不要设 `PYTHONIOENCODING`）；真实订阅导入 42 个插件、过滤 8 个
+小说/音乐站点、0 失败。
 
 ## 17. 常用命令速查
 

@@ -309,3 +309,84 @@ def test_item_list_catalog_first_page_prepends_subcat_cards():
     rows = r.json()["data"]["list"]
     assert [row["title"] for row in rows] == ["动作片", "爱情片"]
     assert all(row["type"] == "Directory" for row in rows)
+
+
+# ---------------------------------------------------------------- TV/App 二级目录
+
+_TV_UA = "1.4.2 (com.trim.tv; build:14209; Android 35) okHttp/4.9.0"
+
+
+def _post_list(url_body, ua=None):
+    async def run():
+        transport = httpx.ASGITransport(app=appmod.app)
+        headers = {"User-Agent": ua} if ua else {}
+        async with httpx.AsyncClient(transport=transport,
+                                     base_url="http://fnmedia.test") as client:
+            return await client.post("/v/api/v1/item/list", json=url_body,
+                                     headers=headers)
+    return asyncio.run(run())
+
+
+def test_tv_catalog_first_page_folder_cards_have_no_video_guid():
+    """TV 一级库首页注入的二级分类 Directory 卡不能带 video_guid。"""
+    fake = _fake_catalog(["动作片", "爱情片"])
+    with patch.object(appmod, "config",
+                      SimpleNamespace(read=lambda key, default=None: True)), \
+            patch.object(appmod, "catalog", fake), \
+            patch.object(appmod, "fnusersmod") as fnusers, \
+            patch.object(appmod, "_viewer_can_open_lib",
+                         lambda request, lib_guid: True):
+        fnusers.resolve.return_value = {"known": False}
+        r = _post_list({"ancestor_guid": appmod.CATALOG_LIB_GUIDS["movie"],
+                        "page": 1}, ua=_TV_UA)
+    assert r.status_code == 200
+    rows = r.json()["data"]["list"]
+    assert [row["title"] for row in rows] == ["动作片", "爱情片"]
+    assert all(row["type"] == "Directory" for row in rows)
+    assert all(row["video_guid"] == "" for row in rows)
+
+
+def test_tv_subcat_seed_cards_keep_directory_identity():
+    """父库同子类缓存可直接出一屏，且 TV 下仍是纯目录身份。"""
+    brief = {"guid": "g1", "title": "片1", "type_name": "动作片",
+             "poster": "http://img/1.jpg", "year": "2026"}
+    fake = _fake_catalog(["动作片"])
+    fake.cached_subcat = lambda cat, genre, limit=22: [dict(brief)]
+    fake.dense_count = lambda cat, scope=catalog_mod.AGG_SCOPE: 0
+    fake.total = lambda cat, scope=catalog_mod.AGG_SCOPE: 600
+    guid = appmod._cat_folder_guid("movie", "动作片")
+    with patch.object(appmod, "config",
+                      SimpleNamespace(read=lambda key, default=None: True)), \
+            patch.object(appmod, "catalog", fake), \
+            patch.object(appmod, "fnusersmod") as fnusers, \
+            patch.object(appmod, "_viewer_can_open_lib",
+                         lambda request, lib_guid: True):
+        fnusers.resolve.return_value = {"known": False}
+        r = _post_list({"parent_guid": guid, "page": 1}, ua=_TV_UA)
+    assert r.status_code == 200
+    data = r.json()["data"]
+    assert len(data["list"]) == 1
+    assert data["total"] == 600
+    row = data["list"][0]
+    assert row["type"] == "Directory"
+    assert row["video_guid"] == ""
+
+
+def test_subcat_empty_wall_reports_zero_total_on_first_page():
+    """空墙不能报 total>0：TV/App 会判成“加载失败”，而不是加载中/暂无内容。"""
+    fake = _fake_catalog(["动作片"])
+    fake.total = lambda cat, scope=catalog_mod.AGG_SCOPE: \
+        catalog_mod.MAX_PAGES * catalog_mod.PAGE_SIZE
+    guid = appmod._cat_folder_guid("movie", "动作片")
+    with patch.object(appmod, "config",
+                      SimpleNamespace(read=lambda key, default=None: True)), \
+            patch.object(appmod, "catalog", fake), \
+            patch.object(appmod, "fnusersmod") as fnusers, \
+            patch.object(appmod, "_viewer_can_open_lib",
+                         lambda request, lib_guid: True):
+        fnusers.resolve.return_value = {"known": False}
+        r = _post_list({"parent_guid": guid, "page": 1})
+    assert r.status_code == 200
+    data = r.json()["data"]
+    assert data["list"] == []
+    assert data["total"] == 0

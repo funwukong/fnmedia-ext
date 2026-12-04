@@ -2735,6 +2735,23 @@ def _catalog_subcat_empty(cat: str, genre: str, mdb_cat: str = "") -> dict:
         "total": 0, "list": [], "jump_list": None}}
 
 
+_SUBCAT_WARMING: set[str] = set()
+
+
+def _warm_subcat_window(vcat: str, page_size: int) -> None:
+    """后台把某子类的真实分页翻进 dense（单飞、不阻塞本次响应）。
+
+    首次进入子类时父库 dense 里的同子类条目只能先撑起一屏；这个任务继续
+    深翻，用户刷新/滚动第二次即可命中完整列表。``_SUBCAT_WARMING`` 防重复。
+    """
+    if vcat in _SUBCAT_WARMING:
+        return
+    _SUBCAT_WARMING.add(vcat)
+    task = _managed_task(catalog.get_window(vcat, 0, page_size),
+                         name=f"catalog-subcat-warm:{vcat}")
+    task.add_done_callback(lambda _t: _SUBCAT_WARMING.discard(vcat))
+
+
 async def _catalog_subcat_list(cat: str, genre: str, body: dict, client,
                                request: Request) -> JSONResponse:
     """二级分类海报墙：只翻该子类的叶子分类，复用海量库分页/去重/缓存。"""
@@ -2760,6 +2777,48 @@ async def _catalog_subcat_list(cat: str, genre: str, body: dict, client,
         else (page - 1) * page_size
     total = catalog.total(vcat)
     offset = max(0, min(offset, total))
+    # 首次进入该子类时专属 dense 还是空的：先拿父库已物化的同子类条目即时
+    # 出一屏，避免 TV/App 在同步深翻上等成“加载失败”。真实子类列表交给
+    # 后台单飞任务补齐，刷新/滚动即命中。
+    if offset == 0:
+        try:
+            _seeded = int(catalog.dense_count(vcat))
+        except (AttributeError, TypeError, ValueError):
+            _seeded = 0
+        _instant: list[dict] = []
+        if _seeded:
+            # 子类已有部分缓存（例如上次只翻到几页）：先整屏返回已有条目，
+            # 不再为了凑满 page_size 同步等待深翻。
+            try:
+                _instant = list(catalog.cached_dense(vcat, page_size) or [])
+            except (AttributeError, KeyError, TypeError, ValueError):
+                _instant = []
+        if not _instant:
+            _seed_fn = getattr(catalog, "cached_subcat", None)
+            if _seed_fn is not None:
+                try:
+                    _instant = list(_seed_fn(cat, genre, page_size) or [])
+                except (AttributeError, KeyError, TypeError, ValueError,
+                        RuntimeError):
+                    _log.debug("catalog subcat seed failed: cat=%s genre=%s",
+                               cat, genre, exc_info=True)
+                    _instant = []
+        _instant = [b for b in _instant
+                    if isinstance(b, dict) and b.get("guid")]
+        if _instant:
+            _rows = _catalog_filter(
+                [_catalog_subcat_card(b, cat, genre) for b in _instant], body)
+            if _rows:
+                _rows = clientmod.normalize_cards(_rows, client)
+                _schedule_browse_probe(_rows, request)
+                if _seeded < page_size:
+                    _warm_subcat_window(vcat, page_size)
+                return JSONResponse({"code": 0, "msg": "", "data": {
+                    "mdb_name": f"{catalogmod.catalog_title(cat)} · {genre}",
+                    "mdb_category": catalogmod.catalog_mdb(cat),
+                    "top_dir": "", "dir": _cat_folder_guid(cat, genre),
+                    "total": max(len(_rows), catalog.total(vcat)),
+                    "list": _rows, "jump_list": None}})
     # 分类深翻首次进入要顺序跨源抓页，慢源多时 10~20s；网页端网关等不到
     # 就统一回“网络异常”（TV/App 有更长的加载态与重试）。给首屏一个有界
     # 等待，超时先回同构空墙并让后台继续翻页，下次刷新/滚动即命中缓存。
@@ -2791,6 +2850,11 @@ async def _catalog_subcat_list(cat: str, genre: str, body: dict, client,
     total = catalog.total(vcat)
     rows = _catalog_filter(
         [_catalog_subcat_card(b, cat, genre) for b in briefs], body)
+    if not rows:
+        # 空墙必须与 total 自洽：offset=0 报 0，客户端会显示“加载中/暂无内容”
+        # 并自动重试；若仍报 MAX_PAGES*20，TV/App 会把“total>0 但 list 为空”
+        # 判成加载失败。offset>0 的空页则收紧到 offset，避免无限翻空页。
+        total = 0 if offset == 0 else min(total, offset)
     rows = clientmod.normalize_cards(rows, client)
     _schedule_browse_probe(rows, request)
     return JSONResponse({"code": 0, "msg": "", "data": {

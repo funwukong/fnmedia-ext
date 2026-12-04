@@ -38,3 +38,17 @@ def test_strict_card_whitelist_and_date():
     out = client.normalize_card(row, c)
     assert out["status"] == "1" and out["release_date"] == ""
     assert "can_play" not in out and "genres" not in out
+
+
+def test_strict_card_directory_keeps_empty_video_guid():
+    """目录节点不能被 guid 派生补回 video_guid。
+
+    TV 看到非空 video_guid 会按视频身份解析，虚拟文件夹没有对应视频实体，
+    进入二级目录即整页“加载失败”；T4/线路/分类文件夹都显式置空。
+    """
+    c = client.Client(kind=client.TV, is_tv=True, strict_card=True)
+    out = client.normalize_card(
+        {"guid": "fnmedia-cat-folder:abc", "type": "Directory",
+         "title": "动作片", "video_guid": "", "path": "", "runtime": 0}, c)
+    assert out["type"] == "Directory"
+    assert out["video_guid"] == ""

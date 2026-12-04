@@ -1367,6 +1367,27 @@ class Catalog:
             dense = self._dense.get(self._scope_key(scope, cat)) or []
             return list(dense[:max(0, int(limit))])
 
+    def cached_subcat(self, cat: str, genre: str, limit: int = 22,
+                      scope: str = AGG_SCOPE) -> list[dict]:
+        """纯本地、零网络：从父库已物化条目里挑同子类的 brief。
+
+        二级分类第一次进入时其专属 dense 还是空的，同步深翻要跨源抓页，
+        TV/App 容易等成“加载失败”。父库首页通常已经物化了一批条目，可按
+        ``type_name`` 归一键直接筛出同子类卡片先渲染；真正的子类深翻仍由
+        后台任务继续，刷新/翻页后自然补齐。
+        """
+        gk = _genre_key(genre)
+        if not gk:
+            return []
+        out: list[dict] = []
+        for b in self.cached_dense(cat, 2000, scope):
+            if _genre_key(str(b.get("type_name") or "")) != gk:
+                continue
+            out.append(b)
+            if len(out) >= max(0, int(limit)):
+                break
+        return out
+
     def dense_fingerprint(self, scope: str = AGG_SCOPE) -> tuple[int, ...]:
         """各大类 dense 长度元组（纯本地、零网络）：详情关联缓存的
         dense 侧指纹。dense 只追加不清零（reset 除外），长度变化即

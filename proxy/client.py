@@ -150,7 +150,12 @@ def normalize_card(row: dict, client: Client) -> dict:
     # 列表模型必需的身份/占位键缺失时补齐，不依赖每个构造器自觉。
     out.setdefault("path", "")
     out.setdefault("runtime", 0)
-    if not out.get("video_guid") and out.get("guid"):
+    # 目录节点不补 video_guid：文件夹的 video_guid 必须是空串。
+    # TV(Flutter) 看到非空 video_guid 会先按“视频”身份解析（拿它找详情/播放），
+    # 虚拟文件夹没有对应的视频实体，解析失败后整页显示“加载失败”。
+    # _vod_directory_card / T4 目录节点都显式置空，这里不能再用 guid 派生覆盖它。
+    if (out.get("type") != "Directory"
+            and not out.get("video_guid") and out.get("guid")):
         from store import video_guid as _vg
         out["video_guid"] = _vg(out["guid"])
     return out
