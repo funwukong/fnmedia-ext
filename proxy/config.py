@@ -300,9 +300,6 @@ DEFAULTS = {
     "hot_library_enabled": True,
     # 虚拟“海量分类”四库媒体库（苹果 CMS 分类深翻）。与热门榜单相互独立开关。
     "catalog_library_enabled": True,
-    # 海量库内的二级分类卡（动作片/爱情片/国产剧…）：子类取自资源站分类表，
-    # 不额外建库/探测；关掉后回到只显示一级海报墙的旧行为。
-    "catalog_subcat_enabled": True,
     "t4_library_enabled": True,
     # 扩展（成人）资源库独立开关：开启后，已被源标记为「福利分类(adult)」的
     # 源才把 ADULT_CAT 纳入浏览。默认关闭：不建路由、不抓取、不显示。

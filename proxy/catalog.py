@@ -339,12 +339,11 @@ EUROPE_ADULT_CAT = "europe_adult"
 WELFARE_CATS = (ADULT_CAT, AI_ADULT_CAT, JP_ADULT_CAT, DOMESTIC_CAT,
                 EUROPE_ADULT_CAT)
 
-# 只有这些库注入二级分类目录（见 `_catalog_subcat_cards`）：
-# 海量电影 / 海量剧集 / 直播 / 伦理片 / 国产系列 / 日韩成人 / 欧美专区。
-# 其余库（动漫、综艺、纪录片、4K、短剧、海外、AI漫剧/成人短剧、体育、
-# 少儿、戏曲、音乐）一律不设二级目录。
-SUBCAT_CATS = frozenset(("movie", "tv", "live", ADULT_CAT, DOMESTIC_CAT,
-                         JP_ADULT_CAT, EUROPE_ADULT_CAT))
+# 二级分类卡（二级库目录）整体下线（v1.2.30）：TV/App 挂卡实测仍会进入
+# “加载失败”，全部分类一律不注入二级卡，也不接受二级目录请求。
+# 保留常量与 `_catalog_subcat_*` 路由：旧 guid 打开时返回同构空墙，
+# 不抛错、不回落官方；要恢复该功能只需把这里改回白名单。
+SUBCAT_CATS = frozenset()
 
 try:
     import features
@@ -1366,27 +1365,6 @@ class Catalog:
         with self._lock:
             dense = self._dense.get(self._scope_key(scope, cat)) or []
             return list(dense[:max(0, int(limit))])
-
-    def cached_subcat(self, cat: str, genre: str, limit: int = 22,
-                      scope: str = AGG_SCOPE) -> list[dict]:
-        """纯本地、零网络：从父库已物化条目里挑同子类的 brief。
-
-        二级分类第一次进入时其专属 dense 还是空的，同步深翻要跨源抓页，
-        TV/App 容易等成“加载失败”。父库首页通常已经物化了一批条目，可按
-        ``type_name`` 归一键直接筛出同子类卡片先渲染；真正的子类深翻仍由
-        后台任务继续，刷新/翻页后自然补齐。
-        """
-        gk = _genre_key(genre)
-        if not gk:
-            return []
-        out: list[dict] = []
-        for b in self.cached_dense(cat, 2000, scope):
-            if _genre_key(str(b.get("type_name") or "")) != gk:
-                continue
-            out.append(b)
-            if len(out) >= max(0, int(limit)):
-                break
-        return out
 
     def dense_fingerprint(self, scope: str = AGG_SCOPE) -> tuple[int, ...]:
         """各大类 dense 长度元组（纯本地、零网络）：详情关联缓存的

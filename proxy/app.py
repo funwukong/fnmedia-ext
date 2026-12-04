@@ -2719,14 +2719,6 @@ def _catalog_filter(rows: list[dict], body: dict) -> list[dict]:
     return rows
 
 
-def _catalog_subcat_card(brief: dict, cat: str, genre: str) -> dict:
-    """子类海报墙里的影片卡：沿用一级库的卡片形态，归属改为子类文件夹。"""
-    row = _catalog_card(brief, cat)
-    row["ancestor_guid"] = _cat_folder_guid(cat, genre)
-    row["ancestor_name"] = f"{catalogmod.catalog_title(cat)} · {genre}"
-    return row
-
-
 def _catalog_subcat_empty(cat: str, genre: str, mdb_cat: str = "") -> dict:
     return {"code": 0, "msg": "", "data": {
         "mdb_name": f"{catalogmod.catalog_title(cat)} · {genre}",
@@ -2735,147 +2727,31 @@ def _catalog_subcat_empty(cat: str, genre: str, mdb_cat: str = "") -> dict:
         "total": 0, "list": [], "jump_list": None}}
 
 
-_SUBCAT_WARMING: set[str] = set()
-
-
-def _warm_subcat_window(vcat: str, page_size: int) -> None:
-    """后台把某子类的真实分页翻进 dense（单飞、不阻塞本次响应）。
-
-    首次进入子类时父库 dense 里的同子类条目只能先撑起一屏；这个任务继续
-    深翻，用户刷新/滚动第二次即可命中完整列表。``_SUBCAT_WARMING`` 防重复。
-    """
-    if vcat in _SUBCAT_WARMING:
-        return
-    _SUBCAT_WARMING.add(vcat)
-    task = _managed_task(catalog.get_window(vcat, 0, page_size),
-                         name=f"catalog-subcat-warm:{vcat}")
-    task.add_done_callback(lambda _t: _SUBCAT_WARMING.discard(vcat))
-
-
 async def _catalog_subcat_list(cat: str, genre: str, body: dict, client,
                                request: Request) -> JSONResponse:
-    """二级分类海报墙：只翻该子类的叶子分类，复用海量库分页/去重/缓存。"""
-    if cat not in catalogmod.SUBCAT_CATS:
-        return JSONResponse(_catalog_subcat_empty(cat, genre))
-    lib_guid = CATALOG_LIB_GUIDS.get(cat)
-    if not lib_guid or not _viewer_can_open_lib(request, lib_guid):
-        return JSONResponse(_catalog_subcat_empty(cat, genre))
-    vcat = f"{cat}{catalogmod.SUBCAT_SEP}{genre}"
-    # 扩展库走独立开关；其余随海量主开关（与一级库判定一致）。
-    if cat in catalogmod.WELFARE_CATS:
-        gate = catalogmod._welfare_on() and catalog.available(vcat)
-    else:
-        gate = catalog_enabled() and catalog.available(vcat)
-    if not gate:
-        return JSONResponse(_catalog_subcat_empty(cat, genre))
-    page = int(body.get("page") or body.get("p") or body.get("page_index")
-               or body.get("pn") or 1)
-    page = max(1, page)
-    page_size = int(body.get("page_size") or 22)
-    page_size = max(1, min(page_size, 100))
-    offset = int(body["offset"]) if body.get("offset") is not None \
-        else (page - 1) * page_size
-    total = catalog.total(vcat)
-    offset = max(0, min(offset, total))
-    # 首次进入该子类时专属 dense 还是空的：先拿父库已物化的同子类条目即时
-    # 出一屏，避免 TV/App 在同步深翻上等成“加载失败”。真实子类列表交给
-    # 后台单飞任务补齐，刷新/滚动即命中。
-    if offset == 0:
-        try:
-            _seeded = int(catalog.dense_count(vcat))
-        except (AttributeError, TypeError, ValueError):
-            _seeded = 0
-        _instant: list[dict] = []
-        if _seeded:
-            # 子类已有部分缓存（例如上次只翻到几页）：先整屏返回已有条目，
-            # 不再为了凑满 page_size 同步等待深翻。
-            try:
-                _instant = list(catalog.cached_dense(vcat, page_size) or [])
-            except (AttributeError, KeyError, TypeError, ValueError):
-                _instant = []
-        if not _instant:
-            _seed_fn = getattr(catalog, "cached_subcat", None)
-            if _seed_fn is not None:
-                try:
-                    _instant = list(_seed_fn(cat, genre, page_size) or [])
-                except (AttributeError, KeyError, TypeError, ValueError,
-                        RuntimeError):
-                    _log.debug("catalog subcat seed failed: cat=%s genre=%s",
-                               cat, genre, exc_info=True)
-                    _instant = []
-        _instant = [b for b in _instant
-                    if isinstance(b, dict) and b.get("guid")]
-        if _instant:
-            _rows = _catalog_filter(
-                [_catalog_subcat_card(b, cat, genre) for b in _instant], body)
-            if _rows:
-                _rows = clientmod.normalize_cards(_rows, client)
-                _schedule_browse_probe(_rows, request)
-                if _seeded < page_size:
-                    _warm_subcat_window(vcat, page_size)
-                return JSONResponse({"code": 0, "msg": "", "data": {
-                    "mdb_name": f"{catalogmod.catalog_title(cat)} · {genre}",
-                    "mdb_category": catalogmod.catalog_mdb(cat),
-                    "top_dir": "", "dir": _cat_folder_guid(cat, genre),
-                    "total": max(len(_rows), catalog.total(vcat)),
-                    "list": _rows, "jump_list": None}})
-    # 分类深翻首次进入要顺序跨源抓页，慢源多时 10~20s；网页端网关等不到
-    # 就统一回“网络异常”（TV/App 有更长的加载态与重试）。给首屏一个有界
-    # 等待，超时先回同构空墙并让后台继续翻页，下次刷新/滚动即命中缓存。
-    # 关键：翻页协程必须 create_task 后 shield——直接 wait_for 超时会
-    # cancel get_window，把它内部已经拉到的页缓存/游标一起取消掉，
-    # 空墙后客户端再刷还是冷启动，等于永远翻不出数据。
-    _window_task = asyncio.ensure_future(
-        catalog.get_window(vcat, offset, page_size))
-    _keep_window_task(_window_task)
-    try:
-        briefs = await asyncio.wait_for(
-            asyncio.shield(_window_task), timeout=_CATALOG_WINDOW_WAIT)
-    except asyncio.TimeoutError:
-        _log.warning("catalog subcat window timeout: cat=%s genre=%s",
-                     cat, genre)
-        briefs = []
-    except asyncio.CancelledError:
-        # 客户端断开时框架会取消整个请求处理链；翻页任务要继续跑完，
-        # 把页缓存/游标留给用户重新打开。
-        if not _window_task.done():
-            _keep_window_task(_window_task)
-        raise
-    except Exception:  # noqa: BLE001
-        # 子类页数换算/分类表缓存异常同样只影响这一页：空墙 + 日志，
-        # 由后台刷新补齐，不让网页端整页 500。
-        _log.warning("catalog subcat window failed: cat=%s genre=%s",
-                     cat, genre, exc_info=True)
-        briefs = []
-    total = catalog.total(vcat)
-    rows = _catalog_filter(
-        [_catalog_subcat_card(b, cat, genre) for b in briefs], body)
-    if not rows:
-        # 空墙必须与 total 自洽：offset=0 报 0，客户端会显示“加载中/暂无内容”
-        # 并自动重试；若仍报 MAX_PAGES*20，TV/App 会把“total>0 但 list 为空”
-        # 判成加载失败。offset>0 的空页则收紧到 offset，避免无限翻空页。
-        total = 0 if offset == 0 else min(total, offset)
-    rows = clientmod.normalize_cards(rows, client)
-    _schedule_browse_probe(rows, request)
-    return JSONResponse({"code": 0, "msg": "", "data": {
-        "mdb_name": f"{catalogmod.catalog_title(cat)} · {genre}",
-        "mdb_category": catalogmod.catalog_mdb(cat),
-        "top_dir": "", "dir": _cat_folder_guid(cat, genre),
-        "total": total, "list": rows, "jump_list": None}})
+    """二级分类海报墙（v1.2.30 已整体下线）：一律返回同构空墙。
+
+    二级卡从全部分类移除；旧 guid 仍命中本路由，返回 total=0 的空墙，
+    客户端显示“暂无内容”，不抛错、不回落官方后端。
+    """
+    return JSONResponse(_catalog_subcat_empty(cat, genre))
 
 
 def _catalog_subcat_detail(cat: str, genre: str, client) -> JSONResponse | None:
-    """二级分类文件夹的详情骨架（客户端进入前会先请求 item/{guid}）。"""
-    if cat not in catalogmod.SUBCAT_CATS:
-        return None
+    """二级分类文件夹的详情骨架（v1.2.30 下线后的旧 guid 兜底）。
+
+    卡片已全部移除，但用户本地可能还留着旧 guid 的入口/缓存：这里仍返回
+    Directory 骨架，让旧入口打开是空文件夹而不是报错。
+    """
     lib_guid = CATALOG_LIB_GUIDS.get(cat)
     if not lib_guid:
         return None
+    # 二级卡已下线：posters 只是旧目录空壳的装饰，失败就留空，不再吞宽。
     try:
         posters = [inj._poster(p) for p in
                    catalog.cached_page_posters(
                        f"{cat}{catalogmod.SUBCAT_SEP}{genre}", 8) if p]
-    except Exception:
+    except (AttributeError, KeyError, TypeError, ValueError):
         _log.debug("_catalog_subcat_detail posters failed", exc_info=True)
         posters = []
     row = inj._base_item(
@@ -3755,7 +3631,8 @@ async def mdb_detail(guid: str, request: Request):
                 titles = await providers.idj_home_quick(
                     src, limit=12, wait=_CATALOG_WINDOW_WAIT)
                 posters = [inj._poster(t.poster) for t in titles if t.poster][:8]
-            except Exception:
+            except (AttributeError, KeyError, TypeError, ValueError):
+                _log.debug("idj home posters failed", exc_info=True)
                 posters = []
             payload = {
                 "guid": guid, "name": standalone_lib_name(src),
@@ -3988,70 +3865,6 @@ def _parse_cat_folder_guid(guid: str) -> tuple[str, str] | None:
         return None
 
 
-def _subcat_posters_from_parent(cat: str, genre: str, limit: int = 8) -> list[str]:
-    """子类还没有自己的缓存时，从父库已物化的 dense 里挑同名类型的海报。
-
-    纯本地：只读 catalog 内存里的 brief（type_name 与子类同名），不联网。
-    一个都挑不到就返回空，卡片用空海报，等用户第一次点进子类后自然补齐。
-    """
-    try:
-        gk = catalogmod._genre_key(genre)
-        out: list[str] = []
-        for b in catalog.cached_dense(cat, 400):
-            if catalogmod._genre_key(str(b.get("type_name") or "")) != gk:
-                continue
-            p = str(b.get("poster") or "")
-            if p and p not in out:
-                out.append(p)
-            if len(out) >= limit:
-                break
-        return out
-    except Exception:
-        _log.debug("_subcat_posters_from_parent failed", exc_info=True)
-        return []
-
-
-def _catalog_subcat_cards(cat: str) -> list[dict]:
-    """一级海量库首页的二级分类卡列表（开关关/无子类时返回 []）。"""
-    if not config.read("catalog_subcat_enabled", True):
-        return []
-    if cat not in catalogmod.SUBCAT_CATS:
-        return []
-    try:
-        genres = catalog.subgenres(cat)
-    except Exception:
-        _log.debug("_catalog_subcat_cards failed: cat=%s", cat, exc_info=True)
-        return []
-    if not genres:
-        return []
-    lib_guid = CATALOG_LIB_GUIDS.get(cat)
-    if not lib_guid:
-        return []
-    mdb_name = catalogmod.catalog_title(cat)
-    mdb_cat = catalogmod.catalog_mdb(cat)
-    out: list[dict] = []
-    for genre in genres:
-        vcat = f"{cat}{catalogmod.SUBCAT_SEP}{genre}"
-        posters: list[str] = []
-        try:
-            posters = catalog.cached_page_posters(vcat, 8)
-        except Exception:
-            _log.debug("_catalog_subcat_cards poster lookup failed", exc_info=True)
-        if not posters:
-            posters = _subcat_posters_from_parent(cat, genre, 8)
-        posters = [inj._poster(p) for p in posters if p]
-        row = inj._base_item(
-            guid=_cat_folder_guid(cat, genre), type="Directory",
-            title=genre, poster=posters[0] if posters else "",
-            ancestor_guid=lib_guid, ancestor_name=mdb_name,
-            ancestor_category=mdb_cat, can_play=0, play_item_guid="",
-            play_error="", status="1", path="", file_name="",
-            video_guid="", runtime=0, season_number=0)
-        row["posters"] = posters
-        out.append(row)
-    return out
-
-
 def _line_item_guid(og: str, line: str, index: int = 0) -> str:
     raw = f"{og}|{line}|{int(index or 0)}".encode("utf-8")
     return _LINE_ITEM_PREFIX + base64.urlsafe_b64encode(raw).decode().rstrip("=")
@@ -4103,7 +3916,7 @@ def _vod_resume_index(brief: dict) -> int:
         target_eg, _ = history.resume_for_title(brief.get("guid", ""), ep_guids)
         ep = store.get_episode(target_eg) if target_eg else None
         return int((ep or {}).get("index", 0) or 0)
-    except Exception:
+    except (AttributeError, KeyError, TypeError, ValueError):
         return 0
 
 
@@ -4869,14 +4682,6 @@ async def item_list(request: Request):
         # 先按旧总数翻、再按找到的数报，前端才不会对着空库一直翻页。
         total = catalog.total(ccat)
         rows = _catalog_filter([_catalog_card(b, ccat) for b in briefs], body)
-        # 一级库首页顶部注入二级分类卡（动作片/爱情片/国产剧…）。只在第一页、
-        # 且用户没有在库内搜索时注入；子类完全来自已加载的分类表，零联网。
-        if offset == 0 and not str(body.get("keyword") or body.get("q")
-                                   or body.get("title") or "").strip():
-            folders = _catalog_subcat_cards(ccat)
-            if folders:
-                seen = {r.get("guid") for r in rows}
-                rows = [f for f in folders if f.get("guid") not in seen] + rows
         rows = clientmod.normalize_cards(rows, client)
         _schedule_browse_probe(rows, request)
         return JSONResponse({"code": 0, "msg": "", "data": {
@@ -5193,7 +4998,8 @@ async def item_detail(guid: str, request: Request):
                 titles = await providers.idj_home_quick(
                     src, limit=200, wait=_CATALOG_WINDOW_WAIT)
                 n = len(titles)
-            except Exception:
+            except (AttributeError, KeyError, TypeError, ValueError):
+                _log.debug("idj standalone count failed", exc_info=True)
                 n = 0
             data = inj._base_item(
                 guid=guid, type="MediaDB", title=standalone_lib_name(src),
@@ -5890,7 +5696,7 @@ async def _browse_probe_worker(ogs: list[str], request: Request) -> None:
     总预算内完成多少记多少，超时即停；在途标记无论成败/超时/取消都清理。"""
     try:
         max_lines = int(config.read("linepredict_max_lines",3) or 3)
-    except Exception:
+    except (TypeError, ValueError):
         max_lines = 3
     max_lines = max(1, min(8, max_lines))
     jobs: list[tuple[str, list[dict]]] = []
@@ -5973,7 +5779,7 @@ def _browse_probe_task_done(task: asyncio.Task) -> None:
         exc = task.exception()
     except asyncio.CancelledError:
         return
-    except Exception:
+    except (AttributeError, KeyError, TypeError, ValueError):
         return
     if exc is not None:
         _log.warning("browse probe failed: %s", type(exc).__name__)

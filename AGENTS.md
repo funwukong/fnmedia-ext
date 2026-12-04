@@ -150,10 +150,11 @@ streams / play / media / favorite / history` 等类；`_LIVE_MERGE_PATHS` 是需
   「漫剧」抢进 AI 漫剧库、被排除表裸词「AI」丢弃。
 - 新增分类要同步 5 处：`CATALOG_GUIDS`（固定 guid）、`catalog_title`、`WELFARE_CATS`、
   `libfilter._KNOWN_CATALOG_CATS` 与福利集合、`app.py` 里 `ADULT_CAT` 的四处门控。
-- **二级库目录只注入 7 个库**：`catalog.SUBCAT_CATS = {movie, tv, live, adult, domestic,
-  jp_adult, europe_adult}`（海量电影/海量剧集/直播/伦理片/国产系列/日韩成人/欧美专区）。
-  其余库（动漫、综艺、纪录片、4K、短剧、海外剧集、AI漫剧、教育、体育、少儿、戏曲、音乐MV）
-  不挂二级目录；新增/调整白名单只改这一个常量，`app.py` 的三处子类路由自动跟随。
+- **二级库目录（二级分类卡）已整体下线（v1.2.30）**：`catalog.SUBCAT_CATS = frozenset()`，
+  全部分类一律不注入二级卡；一级库回归纯影片海报墙。旧二级 guid 走
+  `_catalog_subcat_list/_catalog_subcat_detail` 兜底返回空墙/空目录，不报错。
+  子类路由机制（`_subcat_routes/_subcat_pc/SUBCAT_SEP`）保留，恢复功能只需把
+  `SUBCAT_CATS` 改回白名单并重建 `_catalog_subcat_cards`。
 
 ## 8. idj1 插件子系统
 
@@ -309,7 +310,7 @@ python -m pytest tests/test_idj.py -q --basetemp=... -k import
 | 7 | ~~idj 插件脚本存放于应用目录~~ | `state/idj/sub/` | **v1.2.28 已修**：默认落 `state/idj/sub/`，启动自动迁移旧目录，`_site()` 用绝对路径 |
 | 8 | ~~配置导出/备份不含 idj 脚本正文~~ | `admin_api.py` / `config_export.py` | **v1.2.28 已修**：导出 `version:3` + `idj_scripts`（base64），导入/恢复先写脚本再重建 registry |
 | 9 | ~~`_prewarm_catalog` / `status()` 只覆盖常规 15 类~~ | `app.py` / `catalog.py` | **v1.2.28 已修**：预热走 `visible_categories()`，`status()` 同步福利库键 |
-| 10 | ~~TV/App 进入二级分类目录“加载失败”~~ | `client.py` / `app.py` | **v1.2.29 已修**：`normalize_card` 不再给 `Directory` 补 `video_guid`；空墙 `offset=0` 报 `total=0`，`offset>0` 收紧到 offset；父库同子类条目 `cached_subcat()` 即时出墙，后台单飞深翻补齐 |
+| 10 | ~~TV/App 进入二级分类目录“加载失败”~~ | `client.py` / `app.py` | **v1.2.29 已修后 v1.2.30 整体下线**：二级卡从全部分类移除，`SUBCAT_CATS=frozenset()`；旧 guid 空墙兜底。挂卡类“加载失败”入口不复存在 |
 
 ## 14. 编码约定
 
@@ -350,6 +351,7 @@ $h = (Get-FileHash -Algorithm SHA256 'fnmedia-ext-1.2.18.fpk').Hash
 | v1.2.27 | 修复父类继承复活黑名单类目 + libfilter AI 词表大小写导致的串库 |
 | v1.2.28 | Web “网络异常”根因（getData 本地拦截）+ 路由刷新补跑 + idj 脚本迁 state/导出内嵌 + dense 快照 + 子类同义归并 + 二级库 7 类白名单 + 福利预热/status + 测试顺序污染修复 |
 | v1.2.29 | 修复 TV/App 二级目录“加载失败”：Directory 卡不补 video_guid + 空墙 total 自洽 + cached_subcat 即时出墙/后台深翻 |
+| v1.2.30 | 二级库目录整体下线：SUBCAT_CATS 清空 + 卡片构造/注入/预热移除 + `catalog_subcat_enabled` 键与管理页开关删除 + 旧 guid 空墙兜底 |
 
 ### AI成人短剧库 / 福利库排障要点
 
@@ -360,7 +362,7 @@ $h = (Get-FileHash -Algorithm SHA256 'fnmedia-ext-1.2.18.fpk').Hash
 - 父类继承在 `catalog.resolve_leaf_cat()`；新增福利分类时同步 `_AI_ADULT_KW`/`WELFARE_CATS`/`CATALOG_GUIDS`/`vlibs.CATALOG_CAT_LABEL`/`libfilter._KNOWN_CATALOG_CATS`。
 - `ai_adult` guid 固定 `87fb57b7264f44867010a19fac71d9e4`（官方 1.2.19+ 同值），改它会让客户端旧库卡变孤儿。
 
-验证结论（v1.2.29）：全量 `1674 passed / 3 skipped / 0 failed`（Windows 必须带
+验证结论（v1.2.30）：全量 `1668 passed / 3 skipped / 0 failed`（Windows 必须带
 `--basetemp`，不要设 `PYTHONIOENCODING`）；真实订阅导入 42 个插件、过滤 8 个
 小说/音乐站点、0 失败。
 

@@ -14,7 +14,6 @@ RESTORE_KEYS = {
     "max_per_keyword", "filter_junk", "junk_keywords", "online_first",
     "hot_library_enabled", "hot_library_title", "hot_limit", "hot_per_source",
     "hot_pages_per_source", "hot_refresh_interval", "catalog_library_enabled",
-    "catalog_subcat_enabled",
     "t4_library_enabled", "welfare_library_enabled", "source_priority",
     "prefer_quality_source", "auto_best_source", "line_fastest", "line_fastest_max",
     "line_fastest_timeout", "line_fastest_prefer", "line_autofail", "fixed_line_direct",

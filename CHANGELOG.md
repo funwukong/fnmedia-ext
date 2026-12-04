@@ -2,6 +2,26 @@
 
 本文件记录 fnmedia-ext（飞牛影视在线扩展）每个版本的更新内容，最新版本在最前。
 
+## v1.2.30 — 二级库目录（二级分类卡）整体下线
+
+### 变更
+
+- **全部分类删除二级卡**：TV/App 挂二级卡进入子目录实测仍会“加载失败”，按需求
+  一级海报墙回归 v1.2.27 前形态。`catalog.SUBCAT_CATS` 清空，`_catalog_subcat_cards`
+  / `_subcat_posters_from_parent` / 父库种子即时出墙 / 后台深翻预热全部移除。
+- **旧入口兜底**：本地缓存里可能还留着旧二级目录 guid。`item/list` 的子类路由
+  现在恒返回同构空墙（`total=0`，客户端显示“暂无内容”），`item/{guid}` 仍返回
+  Directory 详情骨架——旧入口打开是空文件夹而不是报错。
+- **管理页开关删除**：「库内显示二级分类卡」开关与 `catalog_subcat_enabled` 配置键
+  一并移除（DEFAULTS 106→105，`/v/api/ext/config` 白名单、`/v/api/ext/libs`、
+  管理页 UI 同步清理）；配置导出/恢复白名单同步删除，旧备份导入时该键进
+  `ignored_keys`，不影响其余恢复。
+
+### 保留
+
+- 子类路由/归并/页数回填（`_subcat_routes` / `_subcat_pc` / `SUBCAT_SEP`）仍保留：
+  单源独立库与 dense 快照仍在用，恢复功能只需把 `SUBCAT_CATS` 改回白名单。
+
 ## v1.2.29 — 修复 TV / App 进入二级分类目录“加载失败”
 
 ### 一、TV 目录卡被补回 `video_guid`（根因）

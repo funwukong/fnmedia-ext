@@ -31,7 +31,7 @@ WHITELIST = {
     "max_per_keyword", "filter_junk", "junk_keywords", "online_first",
     "hot_library_enabled", "hot_library_title", "hot_limit",
     "hot_per_source", "hot_pages_per_source", "hot_refresh_interval",
-    "catalog_library_enabled", "catalog_subcat_enabled", "t4_library_enabled",
+    "catalog_library_enabled", "t4_library_enabled",
     "welfare_library_enabled", "prefer_quality_source",
     "line_fastest", "line_fastest_max", "line_fastest_timeout",
     "line_fastest_prefer", "line_autofail", "fixed_line_direct",
@@ -151,8 +151,9 @@ def test_defaults_fully_classified():
     keys = set(config_mod.DEFAULTS)
     # 79 → 77：2026-11-12 upstream-merge 去 guard，删 guard_zone_enabled /
     # guard_native_enabled 两项默认配置。
-    # 105 → 106：v1.2.13 新增 catalog_subcat_enabled（海量库二级分类卡）。
-    assert len(keys) == 106
+    # 105 → 106：v1.2.13 新增 catalog_subcat_enabled；
+    # 106 → 105：v1.2.30 二级卡下线，删除该键。
+    assert len(keys) == 105
     assert WHITELIST & DEDICATED == set()
     assert WHITELIST & NOT_WRITABLE == set()
     assert DEDICATED & NOT_WRITABLE == set()
