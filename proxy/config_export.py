@@ -61,9 +61,22 @@ def export_config(config_obj) -> dict:
     raw = config_obj.get()
     clean = redact(raw)
     blob = _canonical(clean)
-    return {"schema": 1, "exported_at": int(time.time()),
-            "sha256": hashlib.sha256(blob.encode()).hexdigest(),
-            "config": clean}
+    doc = {"schema": 1, "exported_at": int(time.time()),
+           "sha256": hashlib.sha256(blob.encode()).hexdigest(),
+           "config": clean}
+    # idj 插件脚本正文不放进 config（体积/二进制），作为顶层附件随包导出，
+    # 否则跨设备恢复后 idj://key 只有空壳。
+    try:
+        import idj  # 公开构建会剥离该模块，ImportError 时跳过
+        rows = [s for s in (raw.get("sources") or [])
+                if isinstance(s, dict) and str(s.get("kind") or "") == "idj"]
+        if rows:
+            _rows, scripts = idj.export_payload(rows)
+            if scripts:
+                doc["idj_scripts"] = scripts
+    except Exception:  # noqa: BLE001
+        _log.debug("export idj scripts failed", exc_info=True)
+    return doc
 
 
 def preview_restore(config_obj, document: dict) -> dict:
@@ -134,8 +147,18 @@ def apply_restore(config_obj, document: dict, *, confirm: bool) -> dict:
         _log.exception("config restore apply failed; rolling back")
         config_obj.save(old_config)
         return {"ok": False, "reason": "apply_failed_rolled_back"}
+    restored_scripts = 0
+    scripts = document.get("idj_scripts")
+    if isinstance(scripts, dict) and scripts:
+        try:
+            import idj
+            rows = [s for s in (plan.get("sources") or [])
+                    if isinstance(s, dict) and str(s.get("kind") or "") == "idj"]
+            restored_scripts = idj.import_payload(rows, scripts)
+        except Exception:  # noqa: BLE001
+            _log.debug("restore idj scripts failed", exc_info=True)
     return {"ok": True, "applied": sorted(plan),
-            "sensitive_preserved": True}
+            "sensitive_preserved": True, "idj_scripts": restored_scripts}
 
 
 def _is_sensitive_key(key: str) -> bool:

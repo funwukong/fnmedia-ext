@@ -72,7 +72,11 @@ def _vcat(cat: str, genre: str) -> str:
 # ---------------------------------------------------------------- 归一/归并
 
 def test_genre_key_strips_decoration_and_quality():
-    assert catalog_mod._genre_key("动作片 高清") == "动作片"
+    # 官方 1.2.19 归类：动作片/爱情片并入 动作/爱情（片后缀去重），
+    # 同义表把 美剧/韩剧/港剧 等规范成 欧美剧/韩国剧/香港剧。
+    assert catalog_mod._genre_key("动作片 高清") == "动作"
+    assert catalog_mod._genre_key("美剧") == "欧美剧"
+    assert catalog_mod._genre_key("纪录片") == "纪录片"
     assert catalog_mod._genre_key("🎞海量电影") == "海量电影"
     assert catalog_mod._genre_key(" 国产剧 ") == "国产剧"
     assert catalog_mod._genre_key("") == ""
@@ -130,11 +134,11 @@ def test_available_pagecount_total_for_genre():
     # 还没翻过：页数按 MAX_PAGES 给上界（前端可滚动，首翻后收紧）
     assert cat.pagecount(vcat) == catalog_mod.MAX_PAGES
     assert cat.total(vcat) == catalog_mod.MAX_PAGES * catalog_mod.PAGE_SIZE
-    cat._subcat_pc[(catalog_mod.AGG_SCOPE, "movie", "动作片")] = 30
+    cat._subcat_pc[(catalog_mod.AGG_SCOPE, "movie", "动作")] = 30
     assert cat.pagecount(vcat) == 30
     assert cat.total(vcat) == 30 * catalog_mod.PAGE_SIZE
     # 回填值仍受 MAX_PAGES 约束
-    cat._subcat_pc[(catalog_mod.AGG_SCOPE, "movie", "动作片")] = 9999
+    cat._subcat_pc[(catalog_mod.AGG_SCOPE, "movie", "动作")] = 9999
     assert cat.pagecount(vcat) == catalog_mod.MAX_PAGES
 
 
@@ -187,7 +191,7 @@ def test_load_page_genre_hits_only_matching_leaf_and_backfills_pagecount():
     assert seen == [(catalog_mod.AGG_SCOPE, "movie", 11)]
     assert briefs and briefs[0]["catalog_cat"] == "movie"
     # 首翻回填真实页数，total() 立刻收紧
-    assert cat._subcat_pc[(catalog_mod.AGG_SCOPE, "movie", "动作片")] == 30
+    assert cat._subcat_pc[(catalog_mod.AGG_SCOPE, "movie", "动作")] == 30
 
 
 # ---------------------------------------------------------------- 文件夹 guid

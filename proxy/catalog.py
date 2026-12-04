@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
+import tempfile
 import threading
 import time
 from typing import Any
@@ -64,6 +66,9 @@ CLASS_REFRESH = 6 * 3600
 PAGE_TTL = 10 * 60
 ROUTE_STATE = Path(__file__).resolve().parent.parent / "state" / "catalog_routes.json"
 ROUTE_STATE_TTL = 6 * 3600
+# 密集缓冲快照：冷启动后首窗直接命中，不用等跨源翻页。
+# 测试用临时目录隔离（FNM_STATE_DIR），绝不读写真实 state/。
+DENSE_STATE = Path(__file__).resolve().parent.parent / "state" / "catalog_dense.json"
 CATALOG_SCHEMA_VERSION = 3
 # 空页（多为慢源抖动超时）只短缓存，避免该页被长时间冻结
 EMPTY_TTL = 15
@@ -158,6 +163,21 @@ _GENRE_ORDER = (
     "脱口秀", "访谈", "选秀", "国产", "大陆", "港台", "香港", "台湾",
     "美剧", "韩剧", "日剧", "泰剧", "海外", "欧美", "日本", "韩国", "短剧",
 )
+# 同一子类在源站目录里碎成多张卡（动作 / 动作片、美剧 / 美国剧、港剧 / 香港剧 …）。
+# 只合并明确同义者，其余保留原名；展示名仍取源站原名，命中同义表时用规范名。
+_FINE_SYNONYMS = {
+    "微短剧": "短剧", "网剧": "短剧",
+    "国产电视剧": "国产剧", "内地剧": "国产剧", "大陆剧": "国产剧",
+    "美剧": "欧美剧", "美国剧": "欧美剧", "欧美电视剧": "欧美剧",
+    "韩剧": "韩国剧", "韩国电视剧": "韩国剧",
+    "日剧": "日本剧", "日本电视剧": "日本剧",
+    "港剧": "香港剧", "台剧": "台湾剧",
+    "记录片": "纪录片", "记录": "纪录片", "纪实": "纪录片",
+}
+# 去掉“片”后缀会造出残缺词的名字，保持原样（纪录片≠纪录）。
+_KEEP_PIAN = frozenset({"纪录片", "记录片", "纪实片", "故事片", "戏曲片",
+                        "专题片", "宣传片", "科教片"})
+_GENRE_WORDS = frozenset(_GENRE_ORDER)
 
 
 def _split_subcat(cat: str) -> tuple[str, str]:
@@ -183,6 +203,12 @@ def _genre_key(name: str) -> str:
         if n.endswith(suf) and len(n) > len(suf) + 1:
             n = n[:-len(suf)]
             break
+    n = _FINE_SYNONYMS.get(n, n)
+    # 「动作片/爱情片/剧情片」并入「动作/爱情/剧情」：只在去掉“片”后仍是已知
+    # 类型词时归并，既不产生“动作”“动作片”两张卡，也不会把纪录片变成纪录。
+    if n not in _KEEP_PIAN and n.endswith("片") and len(n) > 1 \
+            and (n[:-1] in _GENRE_WORDS or n[:-1] in _GENERIC_GENRES):
+        n = n[:-1]
     return n
 
 
@@ -312,6 +338,13 @@ DOMESTIC_CAT = "domestic"
 EUROPE_ADULT_CAT = "europe_adult"
 WELFARE_CATS = (ADULT_CAT, AI_ADULT_CAT, JP_ADULT_CAT, DOMESTIC_CAT,
                 EUROPE_ADULT_CAT)
+
+# 只有这些库注入二级分类目录（见 `_catalog_subcat_cards`）：
+# 海量电影 / 海量剧集 / 直播 / 伦理片 / 国产系列 / 日韩成人 / 欧美专区。
+# 其余库（动漫、综艺、纪录片、4K、短剧、海外、AI漫剧/成人短剧、体育、
+# 少儿、戏曲、音乐）一律不设二级目录。
+SUBCAT_CATS = frozenset(("movie", "tv", "live", ADULT_CAT, DOMESTIC_CAT,
+                         JP_ADULT_CAT, EUROPE_ADULT_CAT))
 
 try:
     import features
@@ -665,6 +698,8 @@ class Catalog:
         # (scope, cat, 子类归一化名) -> 该子类在源站的实际页数（首次翻页后回填，
         # 供 total() 给出可滚动的真实上界；未回填前按 MAX_PAGES 兜底）。
         self._subcat_pc: dict[tuple[str, str, str], int] = {}
+        # 快照回填必须在 _dense/_dense_count/_seen_guids/_scanned_page 初始化之后。
+        self._load_dense()
 
     # 移植上游 v0.2.54（缓存管理）：清空海量库分类路由/分页/聚合缓冲
     # （管理页一键清缓存），下次浏览海量库时重新探测分类并深翻。
@@ -705,6 +740,12 @@ class Catalog:
                 pass
             except OSError:
                 _log.debug("catalog route state remove failed", exc_info=True)
+        try:
+            self._dense_path_obj().unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            _log.debug("catalog dense state remove failed", exc_info=True)
 
     @staticmethod
     def _scope_key(scope: str, cat: str) -> str:
@@ -1133,6 +1174,10 @@ class Catalog:
 
     def status(self) -> dict[str, Any]:
         with self._lock:
+            cats = list(CATALOG_CATEGORIES)
+            if _welfare_on():
+                cats.extend((cat, catalog_title(cat), catalog_mdb(cat))
+                            for cat in WELFARE_CATS)
             return {
                 "updated_at": int(self._updated),
                 "categories": {
@@ -1146,8 +1191,21 @@ class Catalog:
                         "pagecount": min(int((self._routes.get(
                             self._scope_key(AGG_SCOPE, cat)) or [{}])[0]
                             .get("pagecount") or 0), MAX_PAGES),
-                    } for cat, _, _ in CATALOG_CATEGORIES},
+                    } for cat, _, _ in dict.fromkeys(cats)},
             }
+
+    def state_matches(self, sources: list[dict]) -> bool:
+        """内存路由是否已按 ``sources`` 当前配置建立（配置/福利开关签名一致）。
+
+        供管理页在“开关切换撞上一次并发刷新”时判断是否需要补跑。
+        """
+        try:
+            sig = self._route_signature(sources)
+        except Exception:  # noqa: BLE001
+            _log.debug("state_matches signature failed", exc_info=True)
+            return False
+        with self._lock:
+            return self._route_state_signature == sig
 
     def _uhd_fallback_routes(self, scope: str) -> list[dict]:
         """4K 回退路由：源没有“4K”分类名时，借电影分类的路由翻页，
@@ -1406,6 +1464,51 @@ class Catalog:
             added += 1
         return added
 
+    # -------------------------------------------------- dense 快照
+    def _dense_path_obj(self) -> Path:
+        env = os.environ.get("FNM_STATE_DIR")
+        if env:
+            return Path(env) / "catalog_dense.json"
+        return DENSE_STATE
+
+    def _dense_path(self) -> str:
+        return str(self._dense_path_obj())
+
+    def _save_dense(self) -> None:
+        """密集缓冲快照（每类前 44 条）：冷重启首窗秒回，不必等跨源翻页。"""
+        try:
+            with self._lock:
+                snap = {k: v[:44] for k, v in list(self._dense.items())[:80] if v}
+                cur = dict(self._scanned_page)
+            path = self._dense_path_obj()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"dense": snap, "scanned": cur}, f, ensure_ascii=False)
+            os.replace(tmp, path)
+        except Exception:
+            _log.debug("catalog dense save failed", exc_info=True)
+
+    def _load_dense(self) -> None:
+        try:
+            with open(self._dense_path(), encoding="utf-8") as f:
+                data = json.load(f)
+            dense = data.get("dense") or {}
+            scanned = data.get("scanned") or {}
+            for k, v in dense.items():
+                if not isinstance(v, list) or not v:
+                    continue
+                self._dense[k] = v
+                self._dense_count[k] = len(v)
+                self._seen_guids[k] = {b.get("guid") for b in v
+                                       if isinstance(b, dict) and b.get("guid")}
+                try:
+                    self._scanned_page[k] = int(scanned.get(k) or 1)
+                except (TypeError, ValueError):
+                    self._scanned_page[k] = 1
+        except Exception:
+            _log.debug("catalog dense load failed", exc_info=True)
+
     # -------------------------------------------------- 页级抓取
     async def _extend_dense(self, scope: str, cat: str, need_count: int) -> int:
         """顺序翻页直到去重后的累计条目数达到 need_count（或翻到该源末页）。
@@ -1452,6 +1555,10 @@ class Catalog:
                 break
         self._dense_count[sk] = len(dense)
         self._enforce_dense_limits_locked(keep_sk=sk)
+        try:
+            asyncio.get_event_loop().call_later(2.0, self._save_dense)
+        except Exception:
+            _log.debug("catalog dense save schedule failed", exc_info=True)
         return len(dense)
 
     async def get_window(self, cat: str, offset: int, limit: int,

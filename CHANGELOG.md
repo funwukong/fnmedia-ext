@@ -2,6 +2,58 @@
 
 本文件记录 fnmedia-ext（飞牛影视在线扩展）每个版本的更新内容，最新版本在最前。
 
+## v1.2.28 — Web 端“网络异常”根因、idj 落盘迁移、目录去重与二级库白名单
+
+### 一、Web 版所有海量库报“网络异常，请检查后重试”
+
+- **根因**：客户端进入海量库前会先 `POST /v/api/v1/user/getData`，官方后端对虚拟库
+  guid 返回 `code=0`；本扩展无该路由，请求落到 `catch_all` 透传上游拿 `code=-6`，
+  网页端据此判定网络故障。TV 版/App 走另一条链路所以不受影响。
+- 在 `catch_all` 之前新增本地路由：请求体里的 `guid`/`key` 命中本扩展虚拟库
+  (`_vkey_for_guid`) 时直接返回 `{"code":0,"msg":"","data":{}}`，其余照旧透传。
+
+### 二、路由刷新丢事件（切换/建库后偶发长时间空库）
+
+- `_schedule_routes_refresh()` 原来只 `refresh_routes()` 一次，180s 超时后放弃，
+  期间用户改配置/开关会永久停在旧路由。改为最多 3 轮：每轮刷新后调
+  `catalog.state_matches(sources)` 校验配置签名，不一致立刻补跑。
+
+### 三、idj1 插件
+
+- **脚本迁出应用目录**：`proxy/assets/drpy/idj/sub/` → `state/idj/sub/`，
+  首次启动自动迁移（`_migrate_legacy()`），`_site()` 返回绝对路径。
+  应用升级整目录替换不再丢脚本；`idj://key` 不再“脚本未就绪”。
+- **导出/备份带脚本正文**：`/v/api/ext/source/export` 升到 `version: 3`，
+  新增 `idj_scripts`（`key -> base64`）；`import-file` 与配置恢复
+  (`config_export.apply_restore`) 都会先写脚本再重建 registry，跨设备可全量迁移。
+- 下载收紧：只接受 http(s) 或订阅内相对路径（移除 `file://`/绝对路径分支），
+  响应体上限 8MB，超限丢弃。
+
+### 四、海量目录质量
+
+- **密集缓冲快照**：`state/catalog_dense.json`（每类前 44 条 + 扫描游标，原子写），
+  冷启动首窗直接命中，不必等跨源翻页；`reset()` 一并删除。
+- **子类同义归并**：`_FINE_SYNONYMS` 合并 美剧/美国剧→欧美剧、韩剧→韩国剧、
+  港剧→香港剧、微短剧/网剧→短剧、记录片/纪实→纪录片；`动作片/爱情片`
+  在词根已知时去掉“片”后缀，一级目录不再出现重复卡。
+
+### 五、二级库目录白名单
+
+- 只有 **海量电影 / 海量剧集 / 直播 / 伦理片 / 国产系列 / 日韩成人 / 欧美专区**
+  注入二级分类（`catalog.SUBCAT_CATS`）；动漫、综艺、4K、短剧、海外剧集、
+  AI漫剧、教育、体育、少儿、戏曲、音乐MV 不再挂二级目录。
+
+### 六、福利库预热与状态
+
+- `_prewarm_catalog()` 改用 `visible_categories()`，福利库开关开启时一并预热。
+- `catalog.status()` 的 `categories` 同步包含福利库键。
+
+### 七、测试
+
+- 新增 `tests/conftest.py`：用例前后快照/恢复 `config.config` 单例，
+  修掉 5 个“单跑通过、全量失败”的顺序污染；`FNM_STATE_DIR` 隔离到临时目录，
+  测试不再读写真实 `state/`。
+
 ## v1.2.27 — 福利父类继承的两个边界修复
 
 - **黑名单/红线不得被父类继承复活**：v1.2.26 的 `resolve_leaf_cat()` 在父类为福利库时

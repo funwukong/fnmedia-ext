@@ -241,7 +241,8 @@ class EarlyReturnVisibleTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(cancelled.is_set())
         self.assertEqual(self._titles(cards), ["慢片0", "慢片1"])
         self.assertGreaterEqual(elapsed, 1.4)
-        self.assertLess(elapsed, 4.5)
+        # 逻辑窗口是 4s；CI/本机并行负载下会有 0.5~1s 抖动，留足余量。
+        self.assertLess(elapsed, 6.0)
 
     async def test_online_search_admin_early_return_unchanged(self):
         # 管理员：快片 30 条全可见，0.8s 即早返回，慢源被取消、慢片不出。

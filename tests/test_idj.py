@@ -122,6 +122,9 @@ class IdjConfigSyncTests(unittest.TestCase):
         import tempfile as _tf
         self._tmp = _tf.TemporaryDirectory()
         self._old_state = cfgmod._STATE
+        # 直接替换 config.config 单例会让 catalog/vlibs/app 里已绑定的旧引用
+        # 与新实例分叉，污染后续用例；tearDown 必须还原原对象。
+        self._old_cfg = cfgmod.config
         self._old_sub = idjmod._SUB_DIR
         self._old_reg = idjmod._REG
         cfgmod._STATE = Path(self._tmp.name) / "config.json"
@@ -136,7 +139,7 @@ class IdjConfigSyncTests(unittest.TestCase):
         self._cfgmod._STATE = self._old_state
         idjmod._SUB_DIR = self._old_sub
         idjmod._REG = self._old_reg
-        self._cfgmod.config = self._cfgmod.Config()
+        self._cfgmod.config = self._old_cfg
         self._tmp.cleanup()
 
     def test_import_registers_config_source(self):

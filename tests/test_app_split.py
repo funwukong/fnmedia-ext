@@ -191,6 +191,8 @@ BASELINE_ROUTES = [
     (('GET', 'HEAD'), '/v/api/ext/pan/play'),
     (('GET', 'HEAD'), '/v/api/ext/pan/uc/play'),
     (('GET', 'HEAD'), '/v/api/ext/pan/ali/play'),
+    # v1.2.28：Web 版虚拟库 user/getData 本地拦截（必须在 catch_all 之前）
+    (('POST',), '/v/api/v1/user/getData'),
     (('DELETE', 'GET', 'HEAD', 'OPTIONS', 'PATCH', 'POST', 'PUT'), '/{full_path:path}'),
 ]
 

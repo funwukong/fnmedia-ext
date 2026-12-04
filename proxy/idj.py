@@ -16,6 +16,7 @@ import base64
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 
 import httpx
@@ -25,11 +26,45 @@ from fnlog import get_logger as _get_logger
 _log = _get_logger("idj")
 
 _ASSET = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "drpy")
-_SUB_DIR = os.path.join(_ASSET, "idj", "sub")
+# 插件脚本放 state/ 而不是应用目录：fpk 升级会整目录替换 app，
+# 放 assets 里会导致升级后全部 idj 源“脚本未就绪”。
+_LEGACY_SUB_DIR = os.path.join(_ASSET, "idj", "sub")
+_DEFAULT_SUB_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "state", "idj", "sub")
+_SUB_DIR = _DEFAULT_SUB_DIR
 _REG = os.path.join(_SUB_DIR, "plugins.json")
+_MAX_SCRIPT = 8 * 1024 * 1024
+_MIGRATED = False
+
+
+def _migrate_legacy() -> None:
+    """旧版把脚本放在 proxy/assets/drpy/idj/sub；首次启动搬到 state/idj/sub。"""
+    global _MIGRATED
+    if _MIGRATED:
+        return
+    try:
+        if os.path.abspath(_SUB_DIR) != os.path.abspath(_DEFAULT_SUB_DIR):
+            return
+        _MIGRATED = True
+        if os.path.exists(_REG) or not os.path.isdir(_LEGACY_SUB_DIR):
+            return
+        if not os.path.exists(os.path.join(_LEGACY_SUB_DIR, "plugins.json")):
+            return
+        Path(_SUB_DIR).mkdir(parents=True, exist_ok=True)
+        copied = 0
+        for fn in os.listdir(_LEGACY_SUB_DIR):
+            src = os.path.join(_LEGACY_SUB_DIR, fn)
+            dst = os.path.join(_SUB_DIR, fn)
+            if os.path.isfile(src) and not os.path.exists(dst):
+                shutil.copy2(src, dst)
+                copied += 1
+        _log.info("idj scripts migrated to state dir: %s files", copied)
+    except OSError:
+        _log.debug("idj legacy migration failed", exc_info=True)
 
 
 def _read_registry() -> dict:
+    _migrate_legacy()
     try:
         return json.loads(Path(_REG).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -106,7 +141,8 @@ def _site_for(manifest: dict, entry_source: str, key: str) -> dict:
         "id": pid,
         "name": str(manifest.get("name") or pid),
         "engine": "idj",
-        "script": f"idj/sub/{key}.js",
+        # 绝对路径：idj_host.mjs 对绝对路径直接读取，升级/目录变化不受影响。
+        "script": _script_path(key),
         "entry": entry,
         "permissions": {
             "http": [str(x) for x in (perms.get("http") or [])],
@@ -124,7 +160,10 @@ def _download(url: str, timeout: float = 15.0) -> str:
                       headers={"User-Agent": "fnmedia-ext/1.2.17"}) as c:
         r = c.get(url)
         r.raise_for_status()
-        return r.text
+        data = r.content
+        if len(data) > _MAX_SCRIPT:
+            raise ValueError(f"响应超过 {_MAX_SCRIPT // 1024 // 1024}MB 上限: {url}")
+        return data.decode("utf-8", "replace")
 
 
 def parse_bundle(text: str) -> tuple[dict, str]:
@@ -231,12 +270,13 @@ def _fetch_one(p: dict, base: str) -> tuple:
     if murl.startswith(("http://", "https://")):
         mtext = _download(murl)
         mbase = murl.rpartition("/")[0]
-    elif murl.startswith(("file://", "/")) or (base and murl):
+    elif base and murl and not murl.startswith(("/", "file:")):
+        # 仅支持订阅同目录相对路径；file:// 会变成任意本地文件读取，不提供。
         mt = (base + "/" + murl.lstrip("/")) if base else murl
         mtext = _download(mt)
         mbase = base
     else:
-        raise ValueError("manifest 地址无效")
+        raise ValueError("manifest 地址无效（仅支持 http(s) 或订阅内相对路径）")
     manifest, source = _fetch_manifest_entry(mtext, mbase)
     mtype = str(manifest.get("type") or "video").strip().lower()
     mname = str(manifest.get("name") or pname).strip()
@@ -449,12 +489,86 @@ def _site(source: dict) -> dict:
     key = source.get("_script_key") or ""
     r = _read_registry().get(key) or {}
     site = dict(r.get("site") or {})
-    site.setdefault("script", f"idj/sub/{key}.js")
+    # 一律用当前 state 目录的绝对路径：旧 registry（相对路径）迁移后也能播。
+    site["script"] = _script_path(key)
     site.setdefault("permissions", {})
     spath = _script_path(key)
     if not os.path.exists(spath):
         raise RuntimeError(f"idj 插件脚本缺失 {spath}")
     return site
+
+
+def export_payload(rows: list[dict]) -> tuple[list[dict], dict[str, str]]:
+    """导出资源站用的 idj 附件：registry site 元数据 + 脚本 base64。
+
+    跨设备导入时脚本正文必须一起带走，否则只有 ``idj://key`` 空壳。
+    """
+    reg = _read_registry()
+    out: list[dict] = []
+    scripts: dict[str, str] = {}
+    for row in rows:
+        item = dict(row)
+        key = str(item.get("_script_key") or "")
+        if key:
+            item["site"] = dict((reg.get(key) or {}).get("site") or {})
+            spath = _script_path(key)
+            try:
+                if os.path.exists(spath) and os.path.getsize(spath) <= _MAX_SCRIPT:
+                    scripts[key] = base64.b64encode(
+                        Path(spath).read_bytes()).decode()
+            except OSError:
+                _log.debug("export idj script failed: %s", key, exc_info=True)
+        out.append(item)
+    return out, scripts
+
+
+def import_payload(rows: list[dict], scripts: dict[str, str]) -> int:
+    """从导出的 ``{idj_sources, idj_scripts}`` 恢复脚本与 registry 条目。"""
+    if not isinstance(scripts, dict):
+        return 0
+    reg = _read_registry()
+    by_key = {str(r.get("_script_key") or ""): r for r in rows if isinstance(r, dict)}
+    restored = 0
+    for key, b64 in scripts.items():
+        row = by_key.get(str(key))
+        if not row or not isinstance(b64, str):
+            continue
+        try:
+            data = base64.b64decode(b64, validate=True)
+        except Exception:  # noqa: BLE001
+            _log.debug("idj import: bad base64 for %s", key, exc_info=True)
+            continue
+        if not data or len(data) > _MAX_SCRIPT:
+            continue
+        try:
+            Path(_SUB_DIR).mkdir(parents=True, exist_ok=True)
+            Path(_script_path(str(key))).write_bytes(data)
+        except OSError:
+            _log.warning("idj import: write script failed: %s", key, exc_info=True)
+            continue
+        site = dict(row.get("site") or {})
+        site.update({
+            "engine": "idj",
+            "script": _script_path(str(key)),
+            "id": site.get("id") or row.get("id") or f"idj-{key}",
+            "name": site.get("name") or row.get("name") or str(key),
+            "entry": site.get("entry") or "main.js",
+            "permissions": site.get("permissions") or row.get("permissions") or {},
+            "settings": site.get("settings") or row.get("settings") or {},
+            "type": row.get("type") or site.get("type") or "video",
+            "adult": bool(row.get("adult", site.get("adult", False))),
+        })
+        reg[str(key)] = {
+            "key": str(key),
+            "name": row.get("name") or site["name"],
+            "script": _script_path(str(key)),
+            "enabled": bool(row.get("enabled", True)),
+            "site": site,
+        }
+        restored += 1
+    if restored:
+        _write_registry(reg)
+    return restored
 
 
 def _call(source: dict, method: str, arg: dict | None = None):

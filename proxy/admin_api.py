@@ -1475,14 +1475,22 @@ def _schedule_routes_refresh():
     async def _run_after_current():
         # 刷新进行中时不能丢事件：连续“关→开”切换若把“开”丢掉，
         # 关状态的重建会先落地且再无重建，扩展库卡永远回不来。
-        # 等当前这轮结束再按最新配置补跑一次（refresh_routes 自身有重入保护）。
+        #
+        # refresh_routes 自带单飞：并发时本次调用会搭上正在跑的那轮，返回的
+        # 是**旧配置**的结果。旧实现等待 180s 后直接放弃，大库刷新超过 3 分钟
+        # 时这次开关切换就永久丢了（只能等 6h 路由过期）。改为：调用后比对
+        # 内存路由签名与当前配置，不一致就补跑，最多 3 轮。
         from app import config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
-        waited = 0
-        while catalog._refreshing and waited < 180:
-            await asyncio.sleep(2)
-            waited += 2
-        if not catalog._refreshing:
-            await catalog.refresh_routes(config.enabled_sources())
+        for attempt in range(3):
+            try:
+                await catalog.refresh_routes(config.enabled_sources())
+            except Exception:  # noqa: BLE001
+                _log.info("scheduled routes refresh incomplete (attempt %s)",
+                          attempt + 1, exc_info=True)
+            if catalog.state_matches(config.enabled_sources()):
+                return
+        _log.warning("scheduled routes refresh still stale after 3 attempts; "
+                     "next refresh will retry")
 
     try:
         asyncio.create_task(_run_after_current())
@@ -1978,8 +1986,16 @@ async def ext_source_export():
             "standalone": bool(s.get("standalone", False)),
             "loose_filter": bool(s.get("loose_filter", False)),
         })
+    scripts: dict[str, str] = {}
+    if idj:
+        try:
+            import idj as _idjmod
+            idj, scripts = _idjmod.export_payload(idj)
+        except Exception:  # noqa: BLE001
+            _log.debug("source export: idj payload failed", exc_info=True)
     return {"code": 0, "msg": "", "data": {
-        "version": 2, "sources": out, "idj_sources": idj}}
+        "version": 3, "sources": out, "idj_sources": idj,
+        "idj_scripts": scripts}}
 
 
 # >>> PRIVATE:IDJ
@@ -2059,14 +2075,31 @@ async def ext_source_import_file(request: Request):
     idj_raw = body.get("idj_sources")
     if idj_raw is None and isinstance(body.get("data"), dict):
         idj_raw = body["data"].get("idj_sources")
+    idj_scripts = body.get("idj_scripts")
+    if idj_scripts is None and isinstance(body.get("data"), dict):
+        idj_scripts = body["data"].get("idj_scripts")
     if not isinstance(raw, list):
         return JSONResponse({"code": 400, "msg": "JSON 需含 sources 数组"},
                             status_code=400)
     added, skipped, noncms = 0, 0, 0
     idj_report = {"candidates": 0, "added": 0, "updated": 0, "added_names": []}
     if isinstance(idj_raw, list) and idj_raw:
+        rows = [x for x in idj_raw if isinstance(x, dict)]
+        # 先按导出包恢复脚本与 registry（带 site 元数据），再注册资源站行；
+        # site/script_b64 不写进 config（脚本正文不进配置文件）。
+        try:
+            import idj as _idjmod
+            _idjmod.import_payload(rows, idj_scripts or {})
+        except Exception:  # noqa: BLE001
+            _log.debug("import-file: idj payload restore failed", exc_info=True)
+        clean_rows = []
+        for x in rows:
+            y = dict(x)
+            y.pop("site", None)
+            y.pop("script_b64", None)
+            clean_rows.append(y)
         idj_report = config.import_idj_sources(
-            [x for x in idj_raw if isinstance(x, dict)])
+            clean_rows)
     for it in raw:
         if not isinstance(it, dict):
             continue

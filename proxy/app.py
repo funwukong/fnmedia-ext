@@ -1445,7 +1445,7 @@ async def _prewarm_catalog(budget: float = HOT_PREWARM_BUDGET_SECONDS) -> None:
     try:
         await asyncio.wait_for(
             asyncio.gather(
-                *[warm_one(c) for c, _t, _x in catalogmod.CATALOG_CATEGORIES],
+                *[warm_one(c) for c, _t, _x in catalogmod.visible_categories()],
                 return_exceptions=True),
             timeout=budget)
     except asyncio.TimeoutError:
@@ -2738,6 +2738,8 @@ def _catalog_subcat_empty(cat: str, genre: str, mdb_cat: str = "") -> dict:
 async def _catalog_subcat_list(cat: str, genre: str, body: dict, client,
                                request: Request) -> JSONResponse:
     """二级分类海报墙：只翻该子类的叶子分类，复用海量库分页/去重/缓存。"""
+    if cat not in catalogmod.SUBCAT_CATS:
+        return JSONResponse(_catalog_subcat_empty(cat, genre))
     lib_guid = CATALOG_LIB_GUIDS.get(cat)
     if not lib_guid or not _viewer_can_open_lib(request, lib_guid):
         return JSONResponse(_catalog_subcat_empty(cat, genre))
@@ -2800,6 +2802,8 @@ async def _catalog_subcat_list(cat: str, genre: str, body: dict, client,
 
 def _catalog_subcat_detail(cat: str, genre: str, client) -> JSONResponse | None:
     """二级分类文件夹的详情骨架（客户端进入前会先请求 item/{guid}）。"""
+    if cat not in catalogmod.SUBCAT_CATS:
+        return None
     lib_guid = CATALOG_LIB_GUIDS.get(cat)
     if not lib_guid:
         return None
@@ -3946,6 +3950,8 @@ def _subcat_posters_from_parent(cat: str, genre: str, limit: int = 8) -> list[st
 def _catalog_subcat_cards(cat: str) -> list[dict]:
     """一级海量库首页的二级分类卡列表（开关关/无子类时返回 []）。"""
     if not config.read("catalog_subcat_enabled", True):
+        return []
+    if cat not in catalogmod.SUBCAT_CATS:
         return []
     try:
         genres = catalog.subgenres(cat)
@@ -6230,6 +6236,26 @@ def _up_status() -> str:
 # P2 拆分：管理 API（/v/api/ext/* 管理端点）。已移入 proxy/admin_api.py；以下重导出（对外 import 名称不变）。
 from admin_api import _ADMIN_LOGIN_LIMITER, _admin_client_key, _admin_limiter_from_config, _cache_sizes, _is_pure_cms, _schedule_routes_refresh, _virtual_lib_list, admin_page, ext_account_acl, ext_account_defaults, ext_accounts, ext_adfilter_replace_rules, ext_adfilter_status, ext_adfilter_toggle, ext_admin_login, ext_admin_token_rotate, ext_admin_token_status, ext_cache_clear, ext_cache_status, ext_continue, ext_diag_resume, ext_favorite_enrich, ext_follow_check, ext_follow_list, ext_follow_set, ext_hot_refresh, ext_import_subscription, ext_import_tvbox, ext_junk_keywords, ext_lib_order, ext_lib_pin, ext_lib_visibility, ext_libs, ext_live, ext_live_clear, ext_local_libs, ext_online, ext_set_config, ext_set_source_proxy, ext_set_subscription_proxy, ext_source_add, ext_source_delete, ext_source_export, ext_source_heal, ext_source_health, ext_source_health_check, ext_source_health_reset, ext_source_import_file, ext_source_loose, ext_source_priority, ext_source_restore, ext_source_refresh, ext_source_standalone, ext_source_test, ext_source_test_all, ext_source_update, ext_status, ext_titles_cache, ext_titles_cache_clear, ext_update_check, ext_update_now, ext_update_status, ext_whoami, linepredict_config, linepredict_reset, linepredict_status, source_health, source_health_reset, admin_router
 app.router.routes.extend(admin_router.routes)
+
+
+# ------------------------------------------------------------- Web 首页 per-lib 用户数据
+@app.post("/v/api/v1/user/getData")
+async def user_get_data(request: Request):
+    """虚拟库的 per-lib 用户数据：官方后端不认识虚拟库 guid，透传会回
+    ``code=-6``，网页端首页把该库显示成“网络异常”。虚拟库一律本地回
+    code0 空数据；真实本地库仍透传官方。
+
+    Web 用 ``{key: <库guid>, lan}``，App 用 ``{guid}``，两种形状都要识别。
+    """
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        _log.debug("user/getData body read failed", exc_info=True)
+        body = {}
+    guid = str((body or {}).get("guid") or (body or {}).get("key") or "")
+    if guid and _vkey_for_guid(guid):
+        return JSONResponse({"code": 0, "msg": "", "data": {}})
+    return await forward_upstream(request)
 
 
 # ------------------------------------------------------------- 兜底透传

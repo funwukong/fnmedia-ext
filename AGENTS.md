@@ -132,7 +132,7 @@ streams / play / media / favorite / history` 等类；`_LIVE_MERGE_PATHS` 是需
 | CMS 源 | 苹果 CMS V10 JSON（`/at/json`）为主，兼容 XML（`/at/xml`，入库时归一为 json） |
 | 搜索聚合 | 多源并发 + 相关性过滤 + 早返回阈值（`search_all`），软超时保留部分结果 |
 | 榜单库（4 个） | 豆瓣周榜 + tag 推荐，缓存 6h；展示/播放解耦：点开详情才实时搜索资源站 |
-| 海量分类库（4 个） | `ac=list` 探测子类 → 归并四大类 → 按页直连 `ac=detail&t=&pg=`，22 条/页窗口 + 全局去重 |
+| 海量分类库（15 类） | `ac=list` 探测子类 → 归并四大类 → 按页直连 `ac=detail&t=&pg=`，22 条/页窗口 + 全局去重 |
 | 独立库 | 单源四类交错成一条流；`standalone_sources_active()` 决定是否出现 |
 | T4 | 远程 T4 协议接入（见 `docs/T4_*.md`），详情/播放走 `t4_service` |
 | 红果短剧 | `hgdj.py`，只查本地已缓存标题 |
@@ -150,6 +150,10 @@ streams / play / media / favorite / history` 等类；`_LIVE_MERGE_PATHS` 是需
   「漫剧」抢进 AI 漫剧库、被排除表裸词「AI」丢弃。
 - 新增分类要同步 5 处：`CATALOG_GUIDS`（固定 guid）、`catalog_title`、`WELFARE_CATS`、
   `libfilter._KNOWN_CATALOG_CATS` 与福利集合、`app.py` 里 `ADULT_CAT` 的四处门控。
+- **二级库目录只注入 7 个库**：`catalog.SUBCAT_CATS = {movie, tv, live, adult, domestic,
+  jp_adult, europe_adult}`（海量电影/海量剧集/直播/伦理片/国产系列/日韩成人/欧美专区）。
+  其余库（动漫、综艺、纪录片、4K、短剧、海外剧集、AI漫剧、教育、体育、少儿、戏曲、音乐MV）
+  不挂二级目录；新增/调整白名单只改这一个常量，`app.py` 的三处子类路由自动跟随。
 
 ## 8. idj1 插件子系统
 
@@ -297,14 +301,14 @@ python -m pytest tests/test_idj.py -q --basetemp=... -k import
 | # | 问题 | 位置 | 处理 |
 |---|---|---|---|
 | 1 | ~~`POST /v/api/ext/source/import-idj` 抛 `NameError: name 'config' is not defined`~~ | `proxy/admin_api.py` 的 `ext_import_idj()` | **v1.2.18 已修**：改为 `cfgmod.config.import_idj_sources(rows)`（模块顶部已 `import config as cfgmod`，不要新增全局 `config`）；回归测试 `tests/test_idj_admin_import.py` |
-| 2 | 5 个顺序污染用例（见 §12） | `tests/` | 需要时给 `conftest.py` 加配置快照/恢复 fixture，不要改断言 |
+| 2 | ~~5 个顺序污染用例（见 §12）~~ | `tests/conftest.py` | **v1.2.28 已修**：autouse fixture 快照/恢复 `config.config` 单例；测试不再互相污染 |
 | 3 | 本机 Python 3.13、CI 3.12 | — | 依赖锁按 3.12 验证；3.13 下注意 `asyncio` 行为差异 |
 | 4 | 公开构建残留 idj 分支代码 | `app.py` / `providers.py` / `config.py` | 入口与 `idj.py` 已剥离，残留分支是惰性导入的死代码，不会崩；要彻底清理需补 `PRIVATE:IDJ` 块 |
-| 5 | Web 缺 `/v/api/v1/user/getData` 本地拦截 | `app.py`（当前无该路由，落 catch_all 透传） | 官方 1.2.19 已加：虚拟库 guid 官方后端回 `code=-6`，网页端会报“网络异常”。照官方实现补本地 `code0` 空数据 |
-| 6 | 缺密集缓冲快照 / 子类同义归并 | `catalog.py` | 官方 1.2.19 有 `catalog_dense.json` 与 `_FINE_SYNONYMS`；本分支没有 → 冷启动首窗更慢、一级目录出现“动作/动作片”重复卡 |
-| 7 | idj 插件脚本存放于应用目录 | `proxy/assets/drpy/idj/sub/` | 应用升级可能整目录替换 → 脚本丢失、`idj://key` 变“脚本未就绪”。建议迁到 `state/idj/sub/` 并在启动时做兼容迁移 |
-| 8 | 配置导出/备份不含 idj 脚本正文 | `admin_api.py` 导出、`config_export.py` | 跨设备导出只带 `idj_sources` 元数据，目标机无 `<key>.js`。导出需内嵌脚本（base64）或整包重新导入 |
-| 9 | `_prewarm_catalog` / `status()` 只覆盖常规 19 类 | `app.py` / `catalog.py` | 福利库冷启动不预热；`STATUS.catalog.categories` 无福利键（管理页用 `/libs` 不受影响） |
+| 5 | ~~Web 缺 `/v/api/v1/user/getData` 本地拦截~~ | `app.py` | **v1.2.28 已修**：`catch_all` 前新增本地路由，虚拟库 guid 返回 `code:0` 空数据；这是网页端“网络异常”的根因 |
+| 6 | ~~缺密集缓冲快照 / 子类同义归并~~ | `catalog.py` | **v1.2.28 已修**：`catalog_dense.json` 快照（原子写，`FNM_STATE_DIR` 可隔离）+ `_FINE_SYNONYMS` 同义归并（含“片”后缀） |
+| 7 | ~~idj 插件脚本存放于应用目录~~ | `state/idj/sub/` | **v1.2.28 已修**：默认落 `state/idj/sub/`，启动自动迁移旧目录，`_site()` 用绝对路径 |
+| 8 | ~~配置导出/备份不含 idj 脚本正文~~ | `admin_api.py` / `config_export.py` | **v1.2.28 已修**：导出 `version:3` + `idj_scripts`（base64），导入/恢复先写脚本再重建 registry |
+| 9 | ~~`_prewarm_catalog` / `status()` 只覆盖常规 15 类~~ | `app.py` / `catalog.py` | **v1.2.28 已修**：预热走 `visible_categories()`，`status()` 同步福利库键 |
 
 ## 14. 编码约定
 
@@ -340,6 +344,7 @@ $h = (Get-FileHash -Algorithm SHA256 'fnmedia-ext-1.2.18.fpk').Hash
 | v1.2.19 | 新增福利库 `ai_adult`（🤖AI成人短剧），合并 AI 成人短剧/漫剧等分类名 |
 | v1.2.26 | 修复 AI成人短剧“一直建库中”：福利父类子类继承 + building 状态 + 关键词大小写 + 恢复 WELFARE_CATS 全集 |
 | v1.2.27 | 修复父类继承复活黑名单类目 + libfilter AI 词表大小写导致的串库 |
+| v1.2.28 | Web “网络异常”根因（getData 本地拦截）+ 路由刷新补跑 + idj 脚本迁 state/导出内嵌 + dense 快照 + 子类同义归并 + 二级库 7 类白名单 + 福利预热/status + 测试顺序污染修复 |
 
 ### AI成人短剧库 / 福利库排障要点
 
