@@ -300,6 +300,11 @@ python -m pytest tests/test_idj.py -q --basetemp=... -k import
 | 2 | 5 个顺序污染用例（见 §12） | `tests/` | 需要时给 `conftest.py` 加配置快照/恢复 fixture，不要改断言 |
 | 3 | 本机 Python 3.13、CI 3.12 | — | 依赖锁按 3.12 验证；3.13 下注意 `asyncio` 行为差异 |
 | 4 | 公开构建残留 idj 分支代码 | `app.py` / `providers.py` / `config.py` | 入口与 `idj.py` 已剥离，残留分支是惰性导入的死代码，不会崩；要彻底清理需补 `PRIVATE:IDJ` 块 |
+| 5 | Web 缺 `/v/api/v1/user/getData` 本地拦截 | `app.py`（当前无该路由，落 catch_all 透传） | 官方 1.2.19 已加：虚拟库 guid 官方后端回 `code=-6`，网页端会报“网络异常”。照官方实现补本地 `code0` 空数据 |
+| 6 | 缺密集缓冲快照 / 子类同义归并 | `catalog.py` | 官方 1.2.19 有 `catalog_dense.json` 与 `_FINE_SYNONYMS`；本分支没有 → 冷启动首窗更慢、一级目录出现“动作/动作片”重复卡 |
+| 7 | idj 插件脚本存放于应用目录 | `proxy/assets/drpy/idj/sub/` | 应用升级可能整目录替换 → 脚本丢失、`idj://key` 变“脚本未就绪”。建议迁到 `state/idj/sub/` 并在启动时做兼容迁移 |
+| 8 | 配置导出/备份不含 idj 脚本正文 | `admin_api.py` 导出、`config_export.py` | 跨设备导出只带 `idj_sources` 元数据，目标机无 `<key>.js`。导出需内嵌脚本（base64）或整包重新导入 |
+| 9 | `_prewarm_catalog` / `status()` 只覆盖常规 19 类 | `app.py` / `catalog.py` | 福利库冷启动不预热；`STATUS.catalog.categories` 无福利键（管理页用 `/libs` 不受影响） |
 
 ## 14. 编码约定
 
@@ -334,6 +339,7 @@ $h = (Get-FileHash -Algorithm SHA256 'fnmedia-ext-1.2.18.fpk').Hash
 | v1.2.18 | 修复 `ext_import_idj` 的 `NameError: config`（导入必失败）；补接口级回归测试 |
 | v1.2.19 | 新增福利库 `ai_adult`（🤖AI成人短剧），合并 AI 成人短剧/漫剧等分类名 |
 | v1.2.26 | 修复 AI成人短剧“一直建库中”：福利父类子类继承 + building 状态 + 关键词大小写 + 恢复 WELFARE_CATS 全集 |
+| v1.2.27 | 修复父类继承复活黑名单类目 + libfilter AI 词表大小写导致的串库 |
 
 ### AI成人短剧库 / 福利库排障要点
 

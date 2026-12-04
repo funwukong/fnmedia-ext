@@ -2,6 +2,18 @@
 
 本文件记录 fnmedia-ext（飞牛影视在线扩展）每个版本的更新内容，最新版本在最前。
 
+## v1.2.27 — 福利父类继承的两个边界修复
+
+- **黑名单/红线不得被父类继承复活**：v1.2.26 的 `resolve_leaf_cat()` 在父类为福利库时
+  直接返回父类，绕过了 `classify_source_class()` 顶部的 `is_redline` / `_BAN_CATEGORIES`
+  判定——`乱伦原创 / SM重口 / 男同GAY` 这类叶子会跟着「伦理片」父类进库。
+  现在 `welfare_cat_hit()` 与 `resolve_leaf_cat()` 都先过红线/黑名单；
+  盘上路由复算也把该判定提到最前，已落盘的违规叶子会被丢弃。
+- **libfilter 大小写口径对齐**：`_AI_ADULT_KW` 是全小写词表，`brief_lib_keys()` 却用
+  `k in type_name` 原样匹配，`AI短剧`（大写 AI、无「成人」）不被识别为福利类目，
+  `route_cat=ai_adult` 会被“普通类型保护”改写成 `catalog:tv`，导致片子串库。
+  改为 AI 词表在 `type_name.lower()` 上匹配，其余中文/`JAV` 词表保持原样。
+
 ## v1.2.26 — AI成人短剧库“一直建库中”修复
 
 > 真机现象：福利库开启后，管理页「🤖AI成人短剧」长期显示“建库中…”，

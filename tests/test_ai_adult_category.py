@@ -6,6 +6,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import catalog
+import libfilter
 
 
 def _welfare(monkeypatch, on: bool):
@@ -118,3 +119,23 @@ def test_refresh_routes_builds_ai_adult_from_parent_category(monkeypatch, tmp_pa
     assert cat.total("ai_adult") == catalog.MAX_PAGES * catalog.PAGE_SIZE
     leaves = [cl for cl in cat._classes["s1"] if cl["cat"] == "ai_adult"]
     assert {cl["type_name"] for cl in leaves} == {"都市", "逆袭"}
+
+
+def test_banned_categories_not_resurrected_by_parent(monkeypatch):
+    """父类继承不得复活黑名单/红线类目（乱伦/SM/男同…）。"""
+    _welfare(monkeypatch, True)
+    parents = {"100": "ai_adult", "200": "adult"}
+    for name in ("乱伦原创", "SM重口", "男同GAY", "母子乱伦", "成人动漫"):
+        assert catalog.resolve_leaf_cat(name, "100", parents, True) is None, name
+        assert catalog.resolve_leaf_cat(name, "200", parents, True) is None, name
+        assert catalog.welfare_cat_hit(name) is None, name
+
+
+def test_libfilter_ai_adult_case_insensitive_route(monkeypatch):
+    """brief 的 type_name 是 AI/ai 混写时，route_cat=ai_adult 不能被改写成 tv。"""
+    _welfare(monkeypatch, True)
+    for typ in ("AI短剧", "ai短剧", "Ai成人", "AI成人短剧"):
+        keys = libfilter.brief_lib_keys({"type_name": typ,
+                                         "catalog_route": {"cat": "ai_adult"}})
+        assert "catalog:ai_adult" in keys, (typ, keys)
+        assert "catalog:tv" not in keys, (typ, keys)

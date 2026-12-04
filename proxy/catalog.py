@@ -482,7 +482,9 @@ def welfare_cat_hit(name: str) -> str | None:
     adult」——后者应继承父类（AI成人短剧 的「都市」子类不能落进伦理片库）。
     """
     n = (name or "").strip()
-    if not n or not _welfare_on():
+    # 黑名单/红线优先于一切福利关键词：父类继承会绕过
+    # classify_source_class() 顶部的前置判定，这里必须重复拦截。
+    if not n or not _welfare_on() or is_redline(n) or n in _BAN_CATEGORIES:
         return None
     nl = n.lower()
     if any(k in nl for k in _AI_ADULT_KW):
@@ -506,6 +508,10 @@ def resolve_leaf_cat(name: str, pid: str, parent_cat: dict,
     子类名是「都市/逆袭/精选」这类中性词。只按子类名判定会让整个库 0 路由。
     父类已判进福利库时，未归类的子类继承父类；已命中更具体分类的子类保持。
     """
+    n = (name or "").strip()
+    # 红线/黑名单类目不得因父类继承复活（乱伦/SM/男同等）。
+    if not n or is_redline(n) or n in _BAN_CATEGORIES:
+        return None
     parent = parent_cat.get(pid)
     hit = welfare_cat_hit(name)
     if hit:
@@ -588,6 +594,10 @@ def revalidate_route_classes(classes: dict, source_by_id) -> tuple[int, int]:
                 continue
             name = str(cl.get("type_name") or "")
             saved = cl.get("cat")
+            # 黑名单/红线优先：父类继承落盘后，不能因“原判是福利库”就保留。
+            if not name or is_redline(name) or name in _BAN_CATEGORIES:
+                dropped += 1
+                continue
             if saved == "shortdrama":
                 kept.append(cl)
                 continue
@@ -606,9 +616,6 @@ def revalidate_route_classes(classes: dict, source_by_id) -> tuple[int, int]:
                 kept.append(cl)
                 continue
             if want is None:
-                if not name or is_redline(name) or name in _BAN_CATEGORIES:
-                    dropped += 1
-                    continue
                 kept.append(cl)
                 continue
             if want != saved:

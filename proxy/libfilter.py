@@ -204,12 +204,15 @@ def brief_lib_keys(brief: dict) -> set[str]:
     # intentionally does not infer welfare categories.
     try:
         import catalog as _catalog
+        # AI 词表是全小写（AI/ai 混写都要认），必须在 lower() 后的文本上匹配；
+        # 其余中文词表保持原样匹配（JAV 等含大写字母，不能 lower）。
+        _tl = type_name.lower()
         explicit_welfare = bool(
-            any(k in type_name for k in (_catalog._ADULT_KW
-                                         + _catalog._AI_ADULT_KW
-                                         + _catalog._JP_ADULT_KW
-                                         + _catalog._DOMESTIC_KW
-                                         + _catalog._EUROPE_ADULT_KW)))
+            any(k in _tl for k in _catalog._AI_ADULT_KW)
+            or any(k in type_name for k in (_catalog._ADULT_KW
+                                            + _catalog._JP_ADULT_KW
+                                            + _catalog._DOMESTIC_KW
+                                            + _catalog._EUROPE_ADULT_KW)))
     except Exception:
         explicit_welfare = False
     normal_type_cats = {"movie", "tv", "anime", "variety", "documentary",
