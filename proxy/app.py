@@ -170,6 +170,7 @@ ONLINE_PREFIX = "/v/media/online"
 _CHART_DETAIL_WAIT = float(os.environ.get("FNMEDIA_CHART_DETAIL_WAIT", "2.5"))
 # T4 detail must never hold the TV/App detail spinner indefinitely.
 _T4_DETAIL_WAIT = float(os.environ.get("FNMEDIA_T4_DETAIL_WAIT", "12"))
+_IDJ_DETAIL_WAIT = float(os.environ.get("FNMEDIA_IDJ_DETAIL_WAIT", "12"))
 _CHART_PLAY_WAIT = float(os.environ.get("FNMEDIA_CHART_PLAY_WAIT", "12"))
 
 # ------------------------------------------------------------------ DNS 缓存
@@ -375,9 +376,15 @@ def standalone_source_of(lib_guid: str, _ctx=None) -> str | None:
         return _ctx._standalone_map().get(lib_guid)
     if not lib_guid:
         return None
-    for s in config.all_sources():
-        if standalone_lib_guid(s["id"]) == lib_guid:
-            return s["id"]
+    try:
+        for s in config.all_sources():
+            if standalone_lib_guid(s["id"]) == lib_guid:
+                return s["id"]
+    except Exception:  # noqa: BLE001
+        # 源配置读取失败（文件损坏/权限）不能让列表接口 500；按非独立库处理，
+        # 后续虚拟库分支仍可正常出数。
+        _log.debug("standalone_source_of failed: guid=%s", lib_guid,
+                   exc_info=True)
     return None
 
 
@@ -498,16 +505,12 @@ from panmatch import _PAN_LINKSTART_RE, _PAN_PROVIDERS, _pan_match
 # _pansou_available() 为 False，播放链路按无网盘线走）——
 from pansou import (
     _PANSOU_MAN_SNAP,
-    _PANSOU_MEDIA_MAP,
-    _PANSOU_MEDIA_STATE,
     _pansou_snapshot,
     PANSOU_LABEL,
     PANSOU_LINE,
     _is_pansou_line_name,
     _pansou_available,
     _pansou_is_user_pick,
-    _pansou_load_media_map,
-    _pansou_flush_media_map,
     _pansou_login_qr_png,
     _pansou_manual_arm,
     _pansou_manual_kick,
@@ -515,9 +518,7 @@ from pansou import (
     _pansou_manual_target,
     _pansou_mark_real_play,
     _pansou_mark_user_pick,
-    _pansou_media_ref,
     _pansou_real_played,
-    _pansou_register_media,
     _pansou_clear_user_pick,
     _pansou_reset,
 )
@@ -856,6 +857,12 @@ def _pick_folder_brief(title: str, want_year: str, briefs: list[dict]) -> dict |
 # 窗口放宽到 25s 的改动不采纳（用户定：默认仍为 8.0）。
 # _FOLDER_BIND_WAIT 保留为默认值常量；其余常量与上游一致。
 _FOLDER_BIND_WAIT = 8.0
+# 海量库首翻（分类深翻）的等待上限（秒）。首翻要顺序跨源抓页，慢源多时
+# 10~20s；电脑浏览器（网页端）的网关等不到就把整页显示成“网络异常，请检查后重试”，
+# 而 TV/App 有更长的加载态并会自行重试，所以同一后端只有网页端报错。
+# 给首屏一个有界等待：超时先回同构空墙（code=0、list=[]），翻页任务继续在后台跑，
+# 用户刷新/滚动第二次就命中缓存。取值 6s：够慢源出一页，也不至于让网关先超时。
+_CATALOG_WINDOW_WAIT = 6.0
 _FOLDER_FAST_SOFT = 2.0
 # 快源搜索的硬超时（wait_for 上限）：并发争用时快源可能 1.5s+ 才返回，给 4s 防止
 # 本来能命中的搜索被短超时截断。正常情况下提前返回参数会让它在 ~0.5s 就收手。
@@ -1438,7 +1445,7 @@ async def _prewarm_catalog(budget: float = HOT_PREWARM_BUDGET_SECONDS) -> None:
     try:
         await asyncio.wait_for(
             asyncio.gather(
-                *[warm_one(c) for c, _t, _x in catalogmod.CATALOG_CATEGORIES],
+                *[warm_one(c) for c, _t, _x in catalogmod.visible_categories()],
                 return_exceptions=True),
             timeout=budget)
     except asyncio.TimeoutError:
@@ -1646,6 +1653,16 @@ async def _access(request: Request, call_next):
         _marks_tokens = None
     try:
         resp = await call_next(request)
+    except Exception as exc:  # noqa: BLE001
+        # 虚拟库路由内部异常（分类表为空、子类页数换算、海报 token 等）以前
+        # 直接冒泡成 HTTP 500；网页端把 500 统一显示成“网络异常，请检查后重试”
+        # （TV/App 会显示库内空态或自行重试，所以只有网页端整页崩）。
+        # 这里收敛为同构 code=-1 JSON（HTTP 200），页面能正常渲染提示。
+        if not _pth.startswith(_SAFE_ERROR_PATHS):
+            raise
+        _log.warning("virtual library handler failed: %s %s err=%s",
+                     request.method, _pth, exc)
+        resp = JSONResponse(_safe_error_payload(_pth), status_code=200)
     finally:
         if _hist_tokens is not None:
             histmod.reset_current_user(_hist_tokens)
@@ -1689,6 +1706,38 @@ _LIVE_STAGES = [
 _LIVE_MERGE_PATHS = {"/v/api/v1/mediadb/list", "/v/api/v1/mediadb/sum",
                      "/v/api/v1/search/list",
                      "/v/api/v1/favorite/list", "/v/api/v1/play/list"}
+
+# 虚拟库接口的错误兜底：这些路径一旦抛异常，飞牛网页端只会显示
+# “网络异常，请检查后重试”（TV/App 会显示库内空态或自行重试）。把未捕获
+# 异常收敛成同构 code=-1 JSON（HTTP 200），既保留可读原因，也不让整页崩掉。
+_SAFE_ERROR_PATHS = ("/v/api/v1/mediadb/", "/v/api/v1/item/",
+                     "/v/api/v1/mdb/", "/v/api/v1/search/")
+
+
+def _empty_item_list_payload(title: str = "在线片库",
+                             category: str = "Mix",
+                             dir_guid: str = "") -> dict:
+    """同构空海报墙：分类深翻/绑定超时时先给客户端可渲染的空目录。"""
+    return {"mdb_name": title, "mdb_category": category, "top_dir": "",
+            "dir": dir_guid, "total": 0, "list": [], "jump_list": None}
+
+
+def _safe_error_payload(path: str) -> dict:
+    msg = "在线片库暂时不可用，请稍后重新进入"
+    if path.startswith("/v/api/v1/item/list"):
+        return {"code": -1, "msg": msg, "data": _empty_item_list_payload()}
+    return {"code": -1, "msg": msg, "data": None}
+
+
+# 网页端有界等待超时后仍在跑的翻页任务：强引用 + 完成即丢弃。
+# asyncio 只对 Task 持弱引用，不登记的话可能被 GC 中途收走，
+# 页缓存/游标就白翻了。
+_DETACHED_WINDOW_TASKS: set = set()
+
+
+def _keep_window_task(task) -> None:
+    _DETACHED_WINDOW_TASKS.add(task)
+    task.add_done_callback(_DETACHED_WINDOW_TASKS.discard)
 
 
 def _live_stage(p: str):
@@ -2624,10 +2673,7 @@ def _catalog_card(brief: dict, cat: str) -> dict:
     sb = _brief_speed_badge(brief)
     row["title"] = title + (f" ·{remarks}" if remarks else "") + (
         f" ·{sb}" if sb else "")
-    # 分类路由缓存可能带着已废弃的 cat（旧路由/新分类上线但未重建）。
-    # 用 .get() 兜底：未知 cat 不抛 KeyError（否则整页 500 → 网页版「网络异常」），
-    # 归属退化为该库本身。
-    row["ancestor_guid"] = CATALOG_LIB_GUIDS.get(cat, CATALOG_LIB_GUIDS["movie"])
+    row["ancestor_guid"] = CATALOG_LIB_GUIDS[cat]
     row["ancestor_name"] = catalogmod.catalog_title(cat)
     row["ancestor_category"] = catalogmod.catalog_mdb(cat)
     row["video_guid"] = video_guid(brief["guid"])
@@ -2692,6 +2738,8 @@ def _catalog_subcat_empty(cat: str, genre: str, mdb_cat: str = "") -> dict:
 async def _catalog_subcat_list(cat: str, genre: str, body: dict, client,
                                request: Request) -> JSONResponse:
     """二级分类海报墙：只翻该子类的叶子分类，复用海量库分页/去重/缓存。"""
+    if cat not in catalogmod.SUBCAT_CATS:
+        return JSONResponse(_catalog_subcat_empty(cat, genre))
     lib_guid = CATALOG_LIB_GUIDS.get(cat)
     if not lib_guid or not _viewer_can_open_lib(request, lib_guid):
         return JSONResponse(_catalog_subcat_empty(cat, genre))
@@ -2712,7 +2760,34 @@ async def _catalog_subcat_list(cat: str, genre: str, body: dict, client,
         else (page - 1) * page_size
     total = catalog.total(vcat)
     offset = max(0, min(offset, total))
-    briefs = await catalog.get_window(vcat, offset, page_size)
+    # 分类深翻首次进入要顺序跨源抓页，慢源多时 10~20s；网页端网关等不到
+    # 就统一回“网络异常”（TV/App 有更长的加载态与重试）。给首屏一个有界
+    # 等待，超时先回同构空墙并让后台继续翻页，下次刷新/滚动即命中缓存。
+    # 关键：翻页协程必须 create_task 后 shield——直接 wait_for 超时会
+    # cancel get_window，把它内部已经拉到的页缓存/游标一起取消掉，
+    # 空墙后客户端再刷还是冷启动，等于永远翻不出数据。
+    _window_task = asyncio.ensure_future(
+        catalog.get_window(vcat, offset, page_size))
+    _keep_window_task(_window_task)
+    try:
+        briefs = await asyncio.wait_for(
+            asyncio.shield(_window_task), timeout=_CATALOG_WINDOW_WAIT)
+    except asyncio.TimeoutError:
+        _log.warning("catalog subcat window timeout: cat=%s genre=%s",
+                     cat, genre)
+        briefs = []
+    except asyncio.CancelledError:
+        # 客户端断开时框架会取消整个请求处理链；翻页任务要继续跑完，
+        # 把页缓存/游标留给用户重新打开。
+        if not _window_task.done():
+            _keep_window_task(_window_task)
+        raise
+    except Exception:  # noqa: BLE001
+        # 子类页数换算/分类表缓存异常同样只影响这一页：空墙 + 日志，
+        # 由后台刷新补齐，不让网页端整页 500。
+        _log.warning("catalog subcat window failed: cat=%s genre=%s",
+                     cat, genre, exc_info=True)
+        briefs = []
     total = catalog.total(vcat)
     rows = _catalog_filter(
         [_catalog_subcat_card(b, cat, genre) for b in briefs], body)
@@ -2727,6 +2802,8 @@ async def _catalog_subcat_list(cat: str, genre: str, body: dict, client,
 
 def _catalog_subcat_detail(cat: str, genre: str, client) -> JSONResponse | None:
     """二级分类文件夹的详情骨架（客户端进入前会先请求 item/{guid}）。"""
+    if cat not in catalogmod.SUBCAT_CATS:
+        return None
     lib_guid = CATALOG_LIB_GUIDS.get(cat)
     if not lib_guid:
         return None
@@ -2737,16 +2814,16 @@ def _catalog_subcat_detail(cat: str, genre: str, client) -> JSONResponse | None:
     except Exception:
         _log.debug("_catalog_subcat_detail posters failed", exc_info=True)
         posters = []
-    row = _catalog_folder_row(cat, genre, posters)
-    # 详情模型比列表模型多一批键（_vod_folder_detail 走 detail_item 同样带齐）。
-    # 缺键会让 TV(Flutter) 详情页整页解析失败，用户看到「网络异常」。
-    cover = posters[0] if posters else ""
-    row.update({
-        "logos": "", "original_title": "", "content_ratings": "",
-        "production_countries": [], "is_watched": 0, "logic_type": 0,
-        "runtime": 0, "backdrops": cover, "posters": cover,
-        "overview": "",
-    })
+    row = inj._base_item(
+        guid=_cat_folder_guid(cat, genre), type="Directory", title=genre,
+        poster=posters[0] if posters else "",
+        ancestor_guid=lib_guid,
+        ancestor_name=catalogmod.catalog_title(cat),
+        ancestor_category=catalogmod.catalog_mdb(cat),
+        can_play=0, play_item_guid="", play_error="", status="1",
+        path="", file_name="", video_guid="", runtime=0, season_number=0)
+    row["posters"] = posters
+    row["overview"] = ""
     return JSONResponse({"code": 0, "msg": "", "data":
                          clientmod.normalize_detail(row, client)})
 
@@ -2870,9 +2947,33 @@ class _ViewerCtx:
         """虚拟库 guid → 稳定库键（查表版 _vkey_for_guid，带 memo）。"""
         if not guid:
             return None
+        # 媒体库根 guid 是固定常量：先查表，避免任何配置读取
+        # （配置异常时 _vkey_for_guid_uncached 会抛错，把列表接口打成 500）。
+        if guid in CHART_LIB_GUIDS.values() or \
+                guid in CATALOG_LIB_GUIDS.values() or \
+                guid == T4_LIB_GUID or \
+                guid in (HOT_LEGACY_GUID, *HOT_LIB_GUIDS.values()):
+            key = vlibsmod.key_of_guid(_canonical_lib_guid(guid))
+            if key:
+                self._vkey_memo[guid] = key
+                return key
         if guid in self._vkey_memo:
             return self._vkey_memo[guid]
-        key = self._vkey_for_guid_uncached(guid)
+        # 文件夹/线路复合 guid 是插件自造前缀，不可能是虚拟库根，
+        # 直接放行，省掉整条配置反查链（红果集 guid 同理，但其库根
+        # 仍是虚拟库，必须留在下面的反查里）。
+        if guid.startswith((_LINE_FOLDER_PREFIX, _LINE_ITEM_PREFIX,
+                            _LINE_SEASON_PREFIX, _CAT_FOLDER_PREFIX,
+                            "hgdj-ep:", "hgdj-season:", "hgdj-mg:")):
+            self._vkey_memo[guid] = None
+            return None
+        try:
+            key = self._vkey_for_guid_uncached(guid)
+        except Exception:  # noqa: BLE001
+            # 反查表构建失败（源配置缺失/损坏）不能让整个列表接口 500：
+            # 按“非虚拟库”放行，与 fail-open 默认一致。
+            _log.debug("vkey_for_guid failed: guid=%s", guid, exc_info=True)
+            key = None
         self._vkey_memo[guid] = key
         return key
 
@@ -3296,12 +3397,25 @@ async def mediadb_list(request: Request):
         # 3) 单源独立媒体库（用户在管理页为某个源勾选“作为独立媒体库”）
         for s in standalone_sources_active():
             scope = s["id"]
-            kind = str(s.get("kind") or "")
+            if str(s.get("kind") or "") == "idj":
+                # idj 独立库首屏不阻塞库列表：立即出空海报卡，后台预暖
+                # providers.idj_home_titles（60s 缓存+单飞），下次刷新命中。
+                _managed_task(providers.idj_home_warm(s),
+                              name=f"idj-warm:{scope}")
+                ps = []
+                inserts.append({
+                    "guid": standalone_lib_guid(scope),
+                    "title": standalone_lib_name(s),
+                    "poster": ps[0] if ps else "", "posters": ps,
+                    "category": "Mix", "view_type": 0, "poster_type": 0,
+                    "refresh_disabled": True,
+                })
+                continue
             if not catalog.standalone_available(scope):
-                # 无分类路由时不插入空海报卡，避免网页首页渲染失败。
+                # 用户显式启用的独立库不能因重启或一次路由探测失败而消失；
+                # 后台重建路由，当前先展示空海报卡片。
                 if catalog.routes_stale() and not catalog._refreshing:
                     _schedule_routes_refresh()
-                continue
             ps: list[str] = []
             try:
                 scope_cats = list(catalogmod.CATALOG_CATEGORIES)
@@ -3572,6 +3686,24 @@ async def mdb_detail(guid: str, request: Request):
     sscope = standalone_source_of(guid)
     if sscope and any(s["id"] == sscope for s in standalone_sources_active()):
         src = next((s for s in config.all_sources() if s["id"] == sscope), {})
+        if str(src.get("kind") or "") == "idj":
+            try:
+                titles = await providers.idj_home_quick(
+                    src, limit=12, wait=_CATALOG_WINDOW_WAIT)
+                posters = [inj._poster(t.poster) for t in titles if t.poster][:8]
+            except Exception:
+                posters = []
+            payload = {
+                "guid": guid, "name": standalone_lib_name(src),
+                "category": "Mix", "dir_list": [], "lan": "zh-CN",
+                "auto_scrap_subtitle": 0, "include_adult": False,
+                "subtitle_lan": "zh-CN", "poster": posters[0] if posters else "",
+                "poster_type": 0, "posters": posters, "view_type": 0,
+                "last_update_time": 0, "sort_num": 0,
+                "auto_progress_thumb": 0, "skip_filesize": 0,
+                "prefer_local_nfo": 0, "refresh_disabled": True,
+            }
+            return JSONResponse({"code": 0, "msg": "", "data": payload})
         posters = []
         try:
             ps: list[str] = []
@@ -3669,10 +3801,8 @@ async def mediadb_sum(request: Request):
                     payload["data"][CATALOG_LIB_GUIDS[cat]] = n
                     total_added += n
     # 扩展库独立开关自己的计数（独立于海量主开关）
-    if catalogmod._welfare_on():
-        for _wcat in catalogmod.WELFARE_CATS:
-            if not catalog.available(_wcat):
-                continue
+    for _wcat in catalogmod.WELFARE_CATS:
+        if catalogmod._welfare_on() and catalog.available(_wcat):
             n = catalog.total(_wcat)
             if n:
                 payload["data"][CATALOG_LIB_GUIDS[_wcat]] = n
@@ -3817,67 +3947,45 @@ def _subcat_posters_from_parent(cat: str, genre: str, limit: int = 8) -> list[st
         return []
 
 
-def _catalog_folder_row(cat: str, genre: str, posters: list[str]) -> dict:
-    """二级分类文件夹卡：与已验证的线路文件夹卡（_vod_directory_card）同形。
-
-    真机 1.2.13 反馈：Movie/TV 分类库里混入字段不全的 Directory 卡会让整页
-    渲染失败（客户端提示「网络异常，请稍后重试」），热门库没有 Directory 卡
-    所以不受影响。这里与线路文件夹卡逐字段对齐：ancestor_category 固定 Mix、
-    季集字段全 0、并补 video_guid/path/runtime——后三者非严格端（网页）
-    normalize_card 不会补，缺 path/runtime 时网页版海量库整页网络异常。
-    """
-    guid = _cat_folder_guid(cat, genre)
-    row = inj._base_item(
-        guid=guid, type="Directory", title=genre,
-        poster=posters[0] if posters else "",
-        ancestor_guid=CATALOG_LIB_GUIDS.get(cat, ""),
-        ancestor_name=catalogmod.catalog_title(cat),
-        ancestor_category="Mix", can_play=0, play_item_guid="",
-        play_error="", status="1")
-    row["posters"] = posters
-    row["video_guid"] = video_guid(guid)
-    # Web 不走 normalize_card（仅 TV 严格端补默认值）。线路文件夹卡经
-    # search_item 自带 path/runtime；本构造器若缺这两键，网页版列表在
-    # Directory 卡渲染路径上会整页报「网络异常」（App/TV 有 setdefault 所以正常）。
-    row["path"] = ""
-    row["runtime"] = 0
-    row["number_of_episodes"] = 0
-    row["number_of_seasons"] = 0
-    row["local_number_of_episodes"] = 0
-    row["local_number_of_seasons"] = 0
-    row["season_number"] = 0
-    row["episode_number"] = 0
-    return row
-
-
 def _catalog_subcat_cards(cat: str) -> list[dict]:
-    """一级海量库首页的二级分类卡列表（开关关/无子类时返回 []）。
-
-    整段容错：分类卡只是导航入口，任何异常都必须退化成“没有卡”，
-    绝不能把整页 item/list 拖成 500（真机表现为「网络异常，请稍后重试」）。
-    """
-    try:
-        if not config.read("catalog_subcat_enabled", True):
-            return []
-        genres = catalog.subgenres(cat)
-        if not genres or not CATALOG_LIB_GUIDS.get(cat):
-            return []
-        out: list[dict] = []
-        for genre in genres:
-            vcat = f"{cat}{catalogmod.SUBCAT_SEP}{genre}"
-            posters: list[str] = []
-            try:
-                posters = catalog.cached_page_posters(vcat, 8)
-            except Exception:
-                _log.debug("subcat posters failed: %s", vcat, exc_info=True)
-            if not posters:
-                posters = _subcat_posters_from_parent(cat, genre, 8)
-            posters = [inj._poster(p) for p in posters if p]
-            out.append(_catalog_folder_row(cat, genre, posters))
-        return out
-    except Exception:
-        _log.warning("catalog subcat cards skipped: cat=%s", cat, exc_info=True)
+    """一级海量库首页的二级分类卡列表（开关关/无子类时返回 []）。"""
+    if not config.read("catalog_subcat_enabled", True):
         return []
+    if cat not in catalogmod.SUBCAT_CATS:
+        return []
+    try:
+        genres = catalog.subgenres(cat)
+    except Exception:
+        _log.debug("_catalog_subcat_cards failed: cat=%s", cat, exc_info=True)
+        return []
+    if not genres:
+        return []
+    lib_guid = CATALOG_LIB_GUIDS.get(cat)
+    if not lib_guid:
+        return []
+    mdb_name = catalogmod.catalog_title(cat)
+    mdb_cat = catalogmod.catalog_mdb(cat)
+    out: list[dict] = []
+    for genre in genres:
+        vcat = f"{cat}{catalogmod.SUBCAT_SEP}{genre}"
+        posters: list[str] = []
+        try:
+            posters = catalog.cached_page_posters(vcat, 8)
+        except Exception:
+            _log.debug("_catalog_subcat_cards poster lookup failed", exc_info=True)
+        if not posters:
+            posters = _subcat_posters_from_parent(cat, genre, 8)
+        posters = [inj._poster(p) for p in posters if p]
+        row = inj._base_item(
+            guid=_cat_folder_guid(cat, genre), type="Directory",
+            title=genre, poster=posters[0] if posters else "",
+            ancestor_guid=lib_guid, ancestor_name=mdb_name,
+            ancestor_category=mdb_cat, can_play=0, play_item_guid="",
+            play_error="", status="1", path="", file_name="",
+            video_guid="", runtime=0, season_number=0)
+        row["posters"] = posters
+        out.append(row)
+    return out
 
 
 def _line_item_guid(og: str, line: str, index: int = 0) -> str:
@@ -3906,6 +4014,14 @@ def _vod_directory_card(row: dict) -> dict:
     row["play_item_guid"] = ""
     row["play_error"] = ""
     row["ancestor_category"] = "Mix"
+    # 纯目录身份：文件夹节点不承载文件/视频信息。此前保留 video_guid/path/
+    # file_name/runtime 时，网页端会先按“视频”身份解析（拿 video_guid 找详情、
+    # 按 file_name 拼播放），解析不到就整页报错；TV/App 会回落成目录。
+    # 与 T4 目录节点保持一致：这些字段一律留空。
+    row["path"] = ""
+    row["file_name"] = ""
+    row["video_guid"] = ""
+    row["runtime"] = 0
     row["number_of_episodes"] = 0
     row["number_of_seasons"] = 0
     row["local_number_of_episodes"] = 0
@@ -4060,7 +4176,6 @@ def _seeded_media_target(mg: str, request: Request | None = None) -> dict | None
     # 直接登记并返回手动 target，不解析、不测速。
     if _is_pansou_line_name(line):
         _pansou_mark_user_pick(mg)
-        _pansou_register_media(og, index)
         is_tv = inj.is_tv(brief)
         return dict(_pansou_manual_target(index), online_guid=og,
                     title=brief.get("title", ""),
@@ -4120,6 +4235,21 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
     # 绑定缓存与在途任务，重新触发全网搜索绑定。用于「刷出空白/加载中」时手动
     # 强制刷新出资源。
     _force = str(body.get("refresh") or body.get("force") or "") in ("1", "true", "yes")
+    lib = (body.get("ancestor_guid") or "").strip()
+    lib_cat = CATALOG_GUID_CAT.get(lib)
+    if lib_cat is not None and not _force:
+        # 海量库首屏由二次请求把整批影片包装成线路文件夹（guid 里已带原片 guid）。
+        # 首次进入时原片可能还没落 store：同步等待按片名绑定最多 8s，网页端网关
+        # 等不到就回“网络异常”。这里先返回同构空墙，绑定转后台单飞，下次刷新即出线路。
+        _bound = store.get_title_by_guid(parent)
+        if not (_bound and _bound.get("lines")):
+            prefetch_folder_binding(_line_folder_guid(parent))
+            title = (_folder_title_hint(parent)
+                     or (catalog.find_brief_by_guid(parent) or {}).get("title")
+                     or "")
+            return JSONResponse({"code": 0, "msg": "", "data":
+                                 _empty_item_list_payload(
+                                     title or "线路", "Movie", parent)})
     if _force:
         try:
             store._titles.pop(parent, None)
@@ -4276,8 +4406,6 @@ def _vod_play_info_from_snapshot(og: str, line: str, index: int,
             info["guid"] = eg
             info["media_guid"] = ep_media_guid(eg, line)
             info["video_guid"] = ep_video_guid(eg, line)
-            if _is_pansou_line_name(line):
-                _pansou_register_media(og, index)
             witem = info.get("item") or {}
             witem["guid"] = _line_item_guid(og, line, index)
             witem["parent_guid"] = _line_season_guid(
@@ -4318,9 +4446,6 @@ def _vod_play_info(guid: str, client) -> JSONResponse | None:
     is_pansou = _is_pansou_line_name(line)
     if is_pansou:
         target = _pansou_manual_target(index)
-        # 登记 media/video guid 反查，使随后 play/play、preset/main
-        # 能锁定本网盘线（重启后缓存 mg 仍可还原身份）。
-        _pansou_register_media(og, index)
     else:
         target = store.resolve_episode(og, line, index)
         if not target:
@@ -4416,14 +4541,6 @@ def _normalize_history_guid(guid: str) -> str:
         if brief is not None and not inj.is_tv(brief):
             return target.get("online_guid") or guid
         return target.get("ep_guid") or guid
-    # 网盘虚拟 mg 是哈希、不在 store 绑定里：用持久化反查表还原身份。
-    ref = _pansou_media_ref(guid)
-    if ref:
-        _rog, _ridx = ref
-        _rb = store.get_title_by_guid(_rog)
-        if _rb is not None and not inj.is_tv(_rb):
-            return _rog
-        return episode_guid(_rog, "", _ridx)
     return guid
 
 
@@ -4463,9 +4580,8 @@ def _record_item_guid(body: dict) -> str:
 
 @app.api_route("/v/api/v1/item/list", methods=["GET", "POST"])
 async def item_list(request: Request):
-    # TV/App 使用 POST JSON；电脑 Web 使用 GET query。两种形状都必须在本地
-    # 接管虚拟库，否则 GET 会落到官方后端，虚拟 guid 被判不存在后前端显示
-    # “网络异常”。
+    # TV/App 用 POST JSON；电脑 Web 用 GET query。两种形状都必须在本地接管
+    # 虚拟库，否则 GET 会落到官方后端，虚拟 guid 被判不存在后前端显示网络异常。
     if request.method == "GET":
         body = dict(request.query_params)
     else:
@@ -4575,7 +4691,33 @@ async def item_list(request: Request):
             any(s["id"] == sscope for s in standalone_sources_active()):
         src = next((s for s in config.all_sources() if s["id"] == sscope), {})
         lib_name = standalone_lib_name(src)
-        src_kind = str(src.get("kind") or "")
+        if str(src.get("kind") or "") == "idj":
+            try:
+                titles = await providers.idj_home_quick(
+                    src, limit=200, wait=_CATALOG_WINDOW_WAIT)
+                rows = []
+                page = max(1, int(body.get("page") or body.get("page_index") or 1))
+                page_size = max(1, min(int(body.get("page_size") or 22), 100))
+                start = (page - 1) * page_size
+                for b in titles[start:start + page_size]:
+                    row = inj.search_item(b)
+                    row["ancestor_guid"] = aguid
+                    row["ancestor_name"] = lib_name
+                    row["ancestor_category"] = "Mix"
+                    row["video_guid"] = video_guid(b["guid"])
+                    _apply_marks(row)
+                    rows.append(_vod_directory_card(row))
+                rows = clientmod.normalize_cards(rows, client)
+                return JSONResponse({"code": 0, "msg": "", "data": {
+                    "mdb_name": lib_name, "mdb_category": "Mix", "top_dir": "",
+                    "dir": "", "total": len(titles), "list": rows,
+                    "jump_list": None}})
+            except Exception:
+                _log.debug("idj standalone browse failed: scope=%s", sscope,
+                           exc_info=True)
+                return JSONResponse({"code": 0, "msg": "", "data": {
+                    "mdb_name": lib_name, "mdb_category": "Mix", "top_dir": "",
+                    "dir": "", "total": 0, "list": [], "jump_list": None}})
         if not catalog.standalone_available(sscope):
             if catalog.routes_stale() and not catalog._refreshing:
                 asyncio.create_task(
@@ -4634,7 +4776,31 @@ async def item_list(request: Request):
             else (page - 1) * page_size
         total = catalog.total(ccat)
         offset = max(0, min(offset, total))
-        briefs = await catalog.get_window(ccat, offset, page_size)
+        # 分类深翻首次进入要顺序跨源抓页，慢源多时 10~20s；网页端网关等不到
+        # 就统一回“网络异常”（TV/App 有更长的加载态与重试）。给首屏一个有界
+        # 等待，超时先回同构空墙并让后台继续翻页，下次刷新/滚动即命中缓存。
+        # 关键：翻页协程必须 create_task 后 shield——直接 wait_for 超时会
+        # cancel get_window，把它内部已经拉到的页缓存/游标一起取消掉，
+        # 空墙后客户端再刷还是冷启动，等于永远翻不出数据。
+        _window_task = asyncio.ensure_future(
+            catalog.get_window(ccat, offset, page_size))
+        _keep_window_task(_window_task)
+        try:
+            briefs = await asyncio.wait_for(
+                asyncio.shield(_window_task), timeout=_CATALOG_WINDOW_WAIT)
+        except asyncio.TimeoutError:
+            _log.warning("catalog window timeout: cat=%s offset=%s", ccat, offset)
+            briefs = []
+        except asyncio.CancelledError:
+            # 客户端断开：翻页任务继续跑完，把页缓存/游标留给用户重新打开。
+            if not _window_task.done():
+                _keep_window_task(_window_task)
+            raise
+        except Exception:  # noqa: BLE001
+            # 分类表/缓存内部异常只影响当前页：回同构空墙，由后台刷新补齐。
+            _log.warning("catalog window failed: cat=%s offset=%s",
+                         ccat, offset, exc_info=True)
+            briefs = []
         # 派生 4K 的总数在翻页后才准（total() 在此场景下返回实际找到的数）；
         # 先按旧总数翻、再按找到的数报，前端才不会对着空库一直翻页。
         total = catalog.total(ccat)
@@ -4776,6 +4942,59 @@ async def _load_t4_detail(guid: str, request: Request):
     return None
 
 
+_IDJ_DETAIL_FUT: dict[str, "asyncio.Future"] = {}
+
+
+async def _load_idj_detail_once(guid: str) -> bool:
+    """Lazily load the real episode list for an idj placeholder card."""
+    brief = store.get_title_by_guid(guid)
+    if not brief:
+        return False
+    loc = brief.get("locator") or {}
+    if loc.get("kind") != "idj":
+        return False
+    if loc.get("loaded_at"):
+        return True
+    source_id, vid = loc.get("source_id") or "", loc.get("vod_id") or ""
+    src = next((s for s in config.all_sources() if s.get("id") == source_id), None)
+    if not src or not vid:
+        return False
+    try:
+        import idj as _idjmod
+        res = await asyncio.wait_for(
+            asyncio.to_thread(_idjmod.detail, src, vid), timeout=_IDJ_DETAIL_WAIT)
+        title = providers._idj_map_detail(
+            src, res.get("result") if isinstance(res, dict) else res,
+            fallback_id=vid)
+        if title is None or not title.sources:
+            return False
+        store.replace_t4_detail(guid, title)
+        return True
+    except Exception:
+        _log.debug("_load_idj_detail failed: guid=%s", guid, exc_info=True)
+        return False
+
+
+async def _load_idj_detail(guid: str) -> bool:
+    """Single-flight wrapper: concurrent opens share one sidecar call (item B)."""
+    fut = _IDJ_DETAIL_FUT.get(guid)
+    if fut is None or fut.done():
+        fut = asyncio.ensure_future(_load_idj_detail_once(guid))
+        _IDJ_DETAIL_FUT[guid] = fut
+
+        def _cleanup(done, _guid=guid):
+            if _IDJ_DETAIL_FUT.get(_guid) is done:
+                _IDJ_DETAIL_FUT.pop(_guid, None)
+
+        fut.add_done_callback(_cleanup)
+    try:
+        return await asyncio.wait_for(
+            asyncio.shield(fut), timeout=_IDJ_DETAIL_WAIT + 2)
+    except Exception:
+        _log.debug("_load_idj_detail join failed: guid=%s", guid, exc_info=True)
+        return False
+
+
 def _t4_media_url(request: Request, mg: str, **params) -> str:
     # Native STRM players consume this URL without the browser's origin resolution.
     scheme = request.headers.get("x-forwarded-proto", "").split(",")[0].strip()
@@ -4905,6 +5124,21 @@ async def item_detail(guid: str, request: Request):
     if sscope is not None and \
             any(s["id"] == sscope for s in standalone_sources_active()):
         src = next((s for s in config.all_sources() if s["id"] == sscope), {})
+        if str(src.get("kind") or "") == "idj":
+            try:
+                titles = await providers.idj_home_quick(
+                    src, limit=200, wait=_CATALOG_WINDOW_WAIT)
+                n = len(titles)
+            except Exception:
+                n = 0
+            data = inj._base_item(
+                guid=guid, type="MediaDB", title=standalone_lib_name(src),
+                can_play=1, number_of_episodes=n, local_number_of_episodes=n,
+                ancestor_guid="", ancestor_name="", ancestor_category="",
+                poster="", logic_type=0)
+            data["play_item_guid"] = ""
+            data["play_error"] = ""
+            return JSONResponse({"code": 0, "msg": "", "data": data})
         _pool = list(catalogmod.CATALOG_CATEGORIES)
         if catalogmod._welfare_on() and src.get("adult"):
             _pool = _pool + [(c, "", "") for c in catalogmod.WELFARE_CATS]
@@ -5133,6 +5367,9 @@ async def item_detail(guid: str, request: Request):
     brief = store.get_title_by_guid(guid)
     if not brief:
         return await forward_upstream(request)
+    if (brief.get("locator") or {}).get("kind") == "idj" and not (brief.get("locator") or {}).get("loaded_at"):
+        await _load_idj_detail(guid)
+        brief = store.get_title_by_guid(guid) or brief
     if not _brief_viewable(request, brief):
         return JSONResponse({"code": -6, "msg": "此媒体库不存在", "data": None})
     data = inj.detail_item(brief)
@@ -5207,6 +5444,9 @@ async def season_list_route(guid: str, request: Request):
     brief = store.get_title_by_guid(guid)
     if not brief:
         return await forward_upstream(request)
+    if (brief.get("locator") or {}).get("kind") == "idj" and not (brief.get("locator") or {}).get("loaded_at"):
+        await _load_idj_detail(guid)
+        brief = store.get_title_by_guid(guid) or brief
     if not inj.is_tv(brief):
         return await forward_upstream(request)
     client = _client_of(request)
@@ -5380,6 +5620,8 @@ from play_proxy import (  # noqa: E402
     _drpy_source_for,
     _resolve_drpy,
     _safe_index,
+    _idj_source_for,
+    _resolve_idj,
 )
 app.router.routes.extend(play_router.routes)
 
@@ -5819,6 +6061,12 @@ async def _poster_upstream_get(request: Request, url: str,
     （与上游一致，有意保留），成功图只放有界内存缓存。
     地址格式、JPEG 占位、纯透传均不动。
     """
+    # 先拆 @Referer=/@headers= 后缀再抓图：此前只在 _serve_online_poster 里拆，
+    # 这里直接拿带后缀的地址去 GET，资源站海报（带防盗链 Referer）必然 4xx，
+    # 网页端整墙海报全变占位图。后缀头与默认头合并，显式头优先。
+    url, _suffix_headers = _split_poster_suffix(url)
+    if _suffix_headers:
+        extra_headers = {**_suffix_headers, **(extra_headers or {})}
     host = urllib.parse.urlsplit(url).netloc.lower()
     # 部分图床（wsyzy 等）防盗链只认播放站 Referer，直抓/origin Referer 均
     # 403，但提供 CDN 镜像域。命中镜像表（adfilter.mirror_poster_url）时直接
@@ -5991,19 +6239,19 @@ app.router.routes.extend(admin_router.routes)
 
 
 # ------------------------------------------------------------- Web 首页 per-lib 用户数据
-
 @app.post("/v/api/v1/user/getData")
 async def user_get_data(request: Request):
-    """虚拟库的 per-lib 用户数据：官方后端不认识我们的虚拟库 guid，透传会回
-    code=-6 → Web 首页弹「网络异常」。虚拟库一律本地回 code0 空数据；
-    真实本地库仍透传官方。"""
+    """虚拟库的 per-lib 用户数据：官方后端不认识虚拟库 guid，透传会回
+    ``code=-6``，网页端首页把该库显示成“网络异常”。虚拟库一律本地回
+    code0 空数据；真实本地库仍透传官方。
+
+    Web 用 ``{key: <库guid>, lan}``，App 用 ``{guid}``，两种形状都要识别。
+    """
     try:
         body = await request.json()
-    except Exception:
+    except Exception:  # noqa: BLE001
         _log.debug("user/getData body read failed", exc_info=True)
         body = {}
-    # Web 用 {key: <库guid>, lan} 取 per-lib 用户数据（App 用 {guid}）；
-    # 两种形状都要识别虚拟库，否则官方回 -6 → Web 首页「网络异常」。
     guid = str((body or {}).get("guid") or (body or {}).get("key") or "")
     if guid and _vkey_for_guid(guid):
         return JSONResponse({"code": 0, "msg": "", "data": {}})

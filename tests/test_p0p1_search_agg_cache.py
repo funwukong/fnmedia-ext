@@ -133,12 +133,10 @@ class AggCacheTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(appmod.vlibsmod, "account_can_see",
                              _can_see({})):
             admin_req = SimpleNamespace(headers={}, state=SimpleNamespace())
-            # rescue=False：本用例只验“聚合缓存按查看者分键 + 每请求重新过滤”，
-            # 精确召回补搜（v1.2.13，快源零命中会再查一轮慢源）另行覆盖，
-            # 关掉它才能让 search_all 调用数保持可断言。
-            admin = await appmod.online_search("共享片", None, request=admin_req,
-                                               rescue=False)
-            self.assertEqual(search.call_count, 1)
+            admin = await appmod.online_search("共享片", None, request=admin_req)
+            # v1.2.13 起有“精确召回补搜”：快源没命中同名/包含时补一轮只查慢源。
+            # 本用例的命中标题（好片/差片）不含“共享片”，故快源 + 补搜各拉一次。
+            self.assertEqual(search.call_count, 2)
             titles = [c["title"].replace("【在线】", "").split(" ·")[0]
                       for c in admin]
             self.assertEqual(sorted(titles), ["好片", "差片"])
@@ -149,12 +147,12 @@ class AggCacheTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(appmod.vlibsmod, "account_can_see",
                              _can_see({"u1": {"catalog:movie"}})):
             u1_req = SimpleNamespace(headers={}, state=SimpleNamespace())
-            u1 = await appmod.online_search("共享片", None, request=u1_req,
-                                            rescue=False)
+            u1 = await appmod.online_search("共享片", None, request=u1_req)
             # P0-1 合入后：聚合缓存按查看者分键（带 visible 回调的聚合可能
             # 被该查看者的早返回截断），u1 不复用管理员的缓存条目，需重新
             # 拉取一次；过滤仍在每请求做，u1 只看到自己可见的「好片」。
-            self.assertEqual(search.call_count, 1)
+            # 同上：u1 自己的快源 + 补搜两轮。
+            self.assertEqual(search.call_count, 2)
             titles = [c["title"].replace("【在线】", "").split(" ·")[0]
                       for c in u1]
             self.assertEqual(titles, ["好片"])

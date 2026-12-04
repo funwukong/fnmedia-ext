@@ -1314,28 +1314,6 @@ async def play_play(request: Request):
                                  "data": clientmod.normalize_detail(info, client)})
         return JSONResponse({"code": 0, "msg": "", "data": {}})
     base_target = _seeded_media_target(mg, request) or store.resolve_media_guid(mg)
-    if base_target is None:
-        # 网盘虚拟线 mg 是哈希：store 无绑定时用持久化反查表还原身份，
-        # 否则重启后客户端缓存的网盘卡会落透传官方/占位环。
-        from pansou import _pansou_media_ref, _pansou_manual_target  # noqa: E402
-        _ref = _pansou_media_ref(mg)
-        if _ref:
-            _rog, _ridx = _ref
-            from app import episode_guid, inj  # noqa: E402
-            _rb = store.get_title_by_guid(_rog)
-            if not _rb:
-                try:
-                    from charts import chart_cache as _cc
-                    _rb = _cc.get_guid(_rog)
-                except Exception:
-                    _rb = None
-            if _rb:
-                _is_tv = inj.is_tv(_rb)
-                base_target = dict(
-                    _pansou_manual_target(_ridx), online_guid=_rog,
-                    title=_rb.get("title", ""),
-                    ep_guid=episode_guid(_rog, "", _ridx) if _is_tv else "",
-                    kind="episode" if _is_tv else "title")
     # P0-3：已知在线标题但打不开任一归属库时直接 -6。
     if base_target is not None \
             and _online_target_viewable(request, base_target, mg, _ctx=_viewer_ctx(request)) is False:
@@ -1395,11 +1373,6 @@ async def play_play(request: Request):
     if chosen_line == PANSOU_LINE or target.get("line") == PANSOU_LINE:
         _pansou_mark_user_pick(mg)
         _pidx = int(base_target.get("index", 0) or 0)
-        try:
-            from pansou import _pansou_register_media as _preg  # noqa: E402
-            _preg(base_target.get("online_guid") or "", _pidx)
-        except Exception:
-            _log.debug("pansou register media failed", exc_info=True)
         try:
             _t0 = base_target.get("title") or base_target.get("ep_title") or ""
             if not _t0:
@@ -2085,18 +2058,6 @@ def _pick_episode(mg: str, request: Request) -> dict | None:
             _title = ""
             if _base:
                 _title = _base.get("title") or _base.get("ep_title") or ""
-            if not _og or not _title:
-                from pansou import _pansou_media_ref as _mref  # noqa: E402
-                _ref = _mref(mg)
-                if _ref:
-                    _rog, _ridx = _ref
-                    _og = _og or _rog
-                    if not _title:
-                        _rec = store.get_title_by_guid(_rog)
-                        _title = (_rec or {}).get("title") or ""
-                    if not _base:
-                        _base = {"online_guid": _rog, "index": _ridx,
-                                 "kind": "title"}
             if not _title and _og:
                 _rec = store.get_title_by_guid(_og)
                 _title = (_rec or {}).get("title") or ""
@@ -2381,6 +2342,47 @@ async def _resolve_drpy(picked: dict) -> bool:
         _log.debug("_resolve_drpy failed", exc_info=True)
         return False
 # <<< PRIVATE:DRPY
+
+
+# idj1 插件源播放解析
+def _idj_source_for(picked: dict) -> dict | None:
+    from app import config  # noqa: E402
+    pf = picked.get("play_from", "")
+    sid = pf.split(":", 1)[0] if ":" in pf else pf
+    return next((s for s in config.all_sources()
+                 if s.get("kind") == "idj" and s.get("id") == sid), None)
+
+
+async def _resolve_idj(picked: dict) -> bool:
+    vid = picked.get("url", "")
+    source = _idj_source_for(picked)
+    if not vid or not source:
+        return False
+    try:
+        import idj as _idjmod
+        flag = str(picked.get("line") or picked.get("play_from") or "").strip()
+        res = await asyncio.to_thread(_idjmod.play, source, vid, flag)
+        streams = res.get("streams") if isinstance(res, dict) else res
+        if not isinstance(streams, list):
+            streams = [streams] if isinstance(streams, dict) else []
+        for stream in streams:
+            if not isinstance(stream, dict):
+                continue
+            url = str(stream.get("url") or stream.get("src") or "").strip()
+            if not re.match(r"^https?://", url, re.I):
+                continue
+            if any(stream.get(k) for k in ("proxy", "hlsKey", "segmentDecrypt", "drm", "rewriteHosts")):
+                continue
+            picked["url"] = url
+            picked["idj"] = False
+            picked["headers"] = {k: v for k, v in (stream.get("headers") or {}).items()
+                                  if str(k).lower() in {"user-agent", "referer", "origin"}}
+            picked["m3u8"] = bool(re.search(r"\.m3u8(\?|$)", url, re.I))
+            return True
+    except Exception:
+        _log.debug("_resolve_idj failed", exc_info=True)
+    return False
+
 
 
 def _safe_index(picked: dict) -> int:

@@ -129,6 +129,11 @@ BASELINE_ROUTES = [
     (('GET',), '/v/api/ext/source/probe/status'),
     (('POST',), '/v/api/ext/source/probe/cancel'),
     (('GET',), '/v/api/ext/source/export'),
+    # idj1 插件导入与启停（实际注册在 CMS 导入之前）
+    (('POST',), '/v/api/ext/source/import-idj'),
+    (('GET',), '/v/api/ext/idj/status'),
+    (('POST',), '/v/api/ext/idj/remote-toggle'),
+    (('POST',), '/v/api/ext/idj/remote-remove'),
     (('POST',), '/v/api/ext/source/import-file'),
     (('POST',), '/v/api/ext/source/update'),
     (('POST',), '/v/api/ext/source/import-tvbox'),
@@ -186,7 +191,7 @@ BASELINE_ROUTES = [
     (('GET', 'HEAD'), '/v/api/ext/pan/play'),
     (('GET', 'HEAD'), '/v/api/ext/pan/uc/play'),
     (('GET', 'HEAD'), '/v/api/ext/pan/ali/play'),
-    # 1.4.1 借鉴项 1：Web 首页 per-lib user/getData（虚拟库本地回 code0）
+    # v1.2.28：Web 版虚拟库 user/getData 本地拦截（必须在 catch_all 之前）
     (('POST',), '/v/api/v1/user/getData'),
     (('DELETE', 'GET', 'HEAD', 'OPTIONS', 'PATCH', 'POST', 'PUT'), '/{full_path:path}'),
 ]
@@ -217,7 +222,7 @@ def test_split_modules_import_standalone():
     import lib_inject
     assert admin_api.admin_router is not None
     assert len(hls_race.hls_router.routes) == 6
-    assert len(admin_api.admin_router.routes) == 122  # +4 验收 +1 源质量 +1 自动清理状态（分类排除已移除）
+    assert len(admin_api.admin_router.routes) == 126  # +4 验收 +1 源质量 +1 自动清理状态 +4 idj1 插件管理
     assert panmatch._pan_match is appmod._pan_match
     assert lib_inject._all_virtual_lib_guids is appmod._all_virtual_lib_guids
     assert hls_race._ensure_playable is appmod._ensure_playable

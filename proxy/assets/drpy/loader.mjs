@@ -37,9 +37,17 @@ export async function resolve(specifier, context, nextResolve) {
     if (UMD_MAP.has(specifier)) {
       return { url: "drpy:umd?" + encodeURIComponent(specifier), shortCircuit: true };
     }
-    return await nextResolve(specifier, context);
+    const resolved = await nextResolve(specifier, context);
+    if (resolved && /^[A-Za-z]:[\\/]/.test(resolved.url || "")) {
+      resolved.url = pathToFileURL(resolved.url).href;
+    }
+    return resolved;
   } catch (e) {
-    return nextResolve(specifier, context);
+    const resolved = await nextResolve(specifier, context);
+    if (resolved && /^[A-Za-z]:[\\/]/.test(resolved.url || "")) {
+      resolved.url = pathToFileURL(resolved.url).href;
+    }
+    return resolved;
   }
 }
 
@@ -64,6 +72,9 @@ export default _lib;
 }
 
 export async function load(url, context, nextLoad) {
+  // Node 24 on Windows may pass an absolute drive path to custom loaders;
+  // defaultLoad only accepts file:/data:/node: URLs.
+  if (/^[A-Za-z]:[\\/]/.test(url)) url = pathToFileURL(url).href;
   if (url === CHEERIO_URL) {
     const cheerioPath = path.join(VENDOR, "cheerio.min.js");
     return {

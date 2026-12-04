@@ -249,7 +249,9 @@ def test_source_import_file_add_skip_noncms(tmp_path, monkeypatch):
         r = cli.post("/v/api/ext/source/import-file", json=payload)
         assert r.status_code == 200
         assert r.json()["data"] == {"added": 1, "skipped": 1,
-                                     "ignored_noncms": 2}
+                                     "ignored_noncms": 2,
+                                     "idj": {"added": 0, "added_names": [],
+                                              "candidates": 0, "updated": 0}}
         names = [s["name"] for s in appmod.config.all_sources()
                  if s["id"] == configmod.Config.make_custom_id(CMS_B["api"])]
         assert names == ["乙站"]

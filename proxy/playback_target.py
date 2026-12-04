@@ -12,6 +12,8 @@ def mode(target: dict | None) -> str:
         return "none"
     if target.get("drpy"):
         return "drpy"
+    if target.get("idj"):
+        return "idj"
     if target.get("xsrc"):
         return "xsrc"
     if target.get("redirect"):
@@ -39,7 +41,7 @@ def needs_special_resolution(target: dict | None) -> bool:
     """Whether a target must enter a resolver before ordinary media probing."""
     if not isinstance(target, dict):
         return False
-    return bool(target.get("xsrc") or target.get("drpy")
+    return bool(target.get("xsrc") or target.get("drpy") or target.get("idj")
                 or target.get("catvod") or target.get("spider_src"))
 
 

@@ -867,7 +867,12 @@ def _virtual_lib_list() -> list[dict]:
                     "title": title, "kind": "catalog",
                     "group": "catalog",
                     "enabled": available and (catalogmod._welfare_on() if is_welfare else catalog_enabled()),
-                    "count": catalog.total(cat) if available else 0})
+                    "count": catalog.total(cat) if available else 0,
+                    # 建库中只在路由重建真正进行时显示；扫描完成后仍无路由
+                    # 说明当前启用的资源站没有该类目，前端要显示“暂无可用分类”
+                    # 而不是永远转圈的“建库中…”。
+                    "building": bool(getattr(catalog, "_refreshing", False)),
+                    "scanned": bool(getattr(catalog, "_updated", 0))})
     for s in standalone_sources_active():
         out.append({"guid": standalone_lib_guid(s["id"]),
                     "key": vlibsmod.make_key(vlibsmod.K_STANDALONE, s["id"]),
@@ -1470,14 +1475,22 @@ def _schedule_routes_refresh():
     async def _run_after_current():
         # 刷新进行中时不能丢事件：连续“关→开”切换若把“开”丢掉，
         # 关状态的重建会先落地且再无重建，扩展库卡永远回不来。
-        # 等当前这轮结束再按最新配置补跑一次（refresh_routes 自身有重入保护）。
+        #
+        # refresh_routes 自带单飞：并发时本次调用会搭上正在跑的那轮，返回的
+        # 是**旧配置**的结果。旧实现等待 180s 后直接放弃，大库刷新超过 3 分钟
+        # 时这次开关切换就永久丢了（只能等 6h 路由过期）。改为：调用后比对
+        # 内存路由签名与当前配置，不一致就补跑，最多 3 轮。
         from app import config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
-        waited = 0
-        while catalog._refreshing and waited < 180:
-            await asyncio.sleep(2)
-            waited += 2
-        if not catalog._refreshing:
-            await catalog.refresh_routes(config.enabled_sources())
+        for attempt in range(3):
+            try:
+                await catalog.refresh_routes(config.enabled_sources())
+            except Exception:  # noqa: BLE001
+                _log.info("scheduled routes refresh incomplete (attempt %s)",
+                          attempt + 1, exc_info=True)
+            if catalog.state_matches(config.enabled_sources()):
+                return
+        _log.warning("scheduled routes refresh still stale after 3 attempts; "
+                     "next refresh will retry")
 
     try:
         asyncio.create_task(_run_after_current())
@@ -1509,7 +1522,7 @@ async def ext_source_standalone(request: Request):
     on = bool(body.get("standalone"))
     target = next((s for s in config.all_sources() if s["id"] == sid), None)
     # >>> PRIVATE:DDUO
-    if features.DDUO and target and target.get("xsrc"):
+    if features.DDUO and target and target.get("xsrc") and target.get("kind") != "idj":
         return JSONResponse({"code": 400, "msg": "多多影视为非标准源，不支持独立媒体库"},
                             status_code=400)
     # <<< PRIVATE:DDUO
@@ -1957,19 +1970,99 @@ async def ext_source_export():
     不含 id/内置标记，便于跨设备导入；jar/小雅等不属本页范围）。"""
     from app import app, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     out = []
+    idj = []
     for s in config.all_sources():
+        if str(s.get("kind") or "") == "idj":
+            idj.append({k: s.get(k) for k in (
+                "id", "name", "api", "kind", "enabled", "standalone",
+                "_script_key", "type", "adult", "permissions", "settings")
+                if k in s})
+            continue
         if not _is_pure_cms(s):
             continue
         out.append({
-            "name": s.get("name", ""),
-            "api": s.get("api", ""),
+            "name": s.get("name", ""), "api": s.get("api", ""),
             "enabled": bool(s.get("enabled", True)),
             "standalone": bool(s.get("standalone", False)),
             "loose_filter": bool(s.get("loose_filter", False)),
         })
-    return {"code": 0, "msg": "", "data": {"version": 1, "sources": out}}
+    scripts: dict[str, str] = {}
+    if idj:
+        try:
+            import idj as _idjmod
+            idj, scripts = _idjmod.export_payload(idj)
+        except Exception:  # noqa: BLE001
+            _log.debug("source export: idj payload failed", exc_info=True)
+    return {"code": 0, "msg": "", "data": {
+        "version": 3, "sources": out, "idj_sources": idj,
+        "idj_scripts": scripts}}
 
 
+# >>> PRIVATE:IDJ
+@admin_router.post("/v/api/ext/source/import-idj")
+async def ext_import_idj(request: Request):
+    """导入 idj1 插件订阅或 .idjplugin 整包。"""
+    from app import _AGG_CACHE, _schedule_routes_refresh, _search_cache
+    import idj as idjmod
+    body = await request.json()
+    try:
+        if body.get("url"):
+            res = await asyncio.to_thread(
+                idjmod.import_subscription, str(body["url"]).strip())
+        elif body.get("text"):
+            text = str(body["text"])
+            if text.lstrip().startswith("{"):
+                obj = json.loads(text)
+                if isinstance(obj, dict) and "plugins" in obj:
+                    res = await asyncio.to_thread(
+                        idjmod.import_subscription, "", text=text)
+                else:
+                    res = {"items": await asyncio.to_thread(
+                        idjmod.import_bundle, text)}
+            else:
+                res = await asyncio.to_thread(
+                    idjmod.import_subscription, "", text=text)
+        else:
+            return JSONResponse({"code": 400, "msg": "需提供 url 或 text"}, status_code=400)
+        rows = idjmod.remote_sources()
+        result = cfgmod.config.import_idj_sources(rows)
+        _search_cache.clear(); _AGG_CACHE.clear(); _schedule_routes_refresh()
+        return {"code": 0, "msg": "", "data": {"import": res, "sources": result}}
+    except Exception as exc:
+        _log.debug("ext_import_idj failed", exc_info=True)
+        return JSONResponse({"code": 502, "msg": f"idj 导入失败：{type(exc).__name__}: {exc}"}, status_code=502)
+
+
+@admin_router.get("/v/api/ext/idj/status")
+async def ext_idj_status():
+    """已安装 idj1 插件列表（含未启用），供管理页展示/启停。"""
+    import idj as _idjmod
+    return {"code": 0, "msg": "", "data": {"plugins": _idjmod.remote_status()}}
+
+
+@admin_router.post("/v/api/ext/idj/remote-toggle")
+async def ext_idj_remote_toggle(request: Request):
+    body = await request.json() or {}
+    import idj as _idjmod
+    if not _idjmod.set_remote_enabled(str(body.get("key") or ""), bool(body.get("enabled"))):
+        return JSONResponse({"code": 400, "msg": "未知插件或脚本未就绪"}, status_code=400)
+    from app import _schedule_routes_refresh  # noqa: E402
+    _schedule_routes_refresh()
+    return {"code": 0, "msg": "", "data": {"ok": True}}
+
+
+@admin_router.post("/v/api/ext/idj/remote-remove")
+async def ext_idj_remote_remove(request: Request):
+    body = await request.json() or {}
+    import idj as _idjmod
+    if not _idjmod.remove_remote(str(body.get("key") or "")):
+        return JSONResponse({"code": 400, "msg": "未知插件"}, status_code=400)
+    from app import _schedule_routes_refresh  # noqa: E402
+    _schedule_routes_refresh()
+    return {"code": 0, "msg": "", "data": {"ok": True}}
+
+
+# <<< PRIVATE:IDJ
 @admin_router.post("/v/api/ext/source/import-file")
 async def ext_source_import_file(request: Request):
     """从导出的 JSON（或含 sources 数组的兼容结构）批量导入纯 CMS 源。
@@ -1979,10 +2072,34 @@ async def ext_source_import_file(request: Request):
     raw = body.get("sources")
     if raw is None and isinstance(body.get("data"), dict):
         raw = body["data"].get("sources")
+    idj_raw = body.get("idj_sources")
+    if idj_raw is None and isinstance(body.get("data"), dict):
+        idj_raw = body["data"].get("idj_sources")
+    idj_scripts = body.get("idj_scripts")
+    if idj_scripts is None and isinstance(body.get("data"), dict):
+        idj_scripts = body["data"].get("idj_scripts")
     if not isinstance(raw, list):
         return JSONResponse({"code": 400, "msg": "JSON 需含 sources 数组"},
                             status_code=400)
     added, skipped, noncms = 0, 0, 0
+    idj_report = {"candidates": 0, "added": 0, "updated": 0, "added_names": []}
+    if isinstance(idj_raw, list) and idj_raw:
+        rows = [x for x in idj_raw if isinstance(x, dict)]
+        # 先按导出包恢复脚本与 registry（带 site 元数据），再注册资源站行；
+        # site/script_b64 不写进 config（脚本正文不进配置文件）。
+        try:
+            import idj as _idjmod
+            _idjmod.import_payload(rows, idj_scripts or {})
+        except Exception:  # noqa: BLE001
+            _log.debug("import-file: idj payload restore failed", exc_info=True)
+        clean_rows = []
+        for x in rows:
+            y = dict(x)
+            y.pop("site", None)
+            y.pop("script_b64", None)
+            clean_rows.append(y)
+        idj_report = config.import_idj_sources(
+            clean_rows)
     for it in raw:
         if not isinstance(it, dict):
             continue
@@ -2012,10 +2129,11 @@ async def ext_source_import_file(request: Request):
         else:
             skipped += 1
     _search_cache.clear(); _AGG_CACHE.clear()
-    if added:
+    if added or idj_report.get("added") or idj_report.get("updated"):
         _schedule_routes_refresh()
     return {"code": 0, "msg": "", "data": {"added": added, "skipped": skipped,
-                                            "ignored_noncms": noncms}}
+                                            "ignored_noncms": noncms,
+                                            "idj": idj_report}}
 
 
 @admin_router.post("/v/api/ext/source/update")

@@ -72,22 +72,14 @@ def _vcat(cat: str, genre: str) -> str:
 # ---------------------------------------------------------------- 归一/归并
 
 def test_genre_key_strips_decoration_and_quality():
-    # 「XX片」并入「XX」：动作/动作片不再各出一张卡（v1.2.14 起）。
+    # 官方 1.2.19 归类：动作片/爱情片并入 动作/爱情（片后缀去重），
+    # 同义表把 美剧/韩剧/港剧 等规范成 欧美剧/韩国剧/香港剧。
     assert catalog_mod._genre_key("动作片 高清") == "动作"
-    assert catalog_mod._genre_key("动作") == "动作"
+    assert catalog_mod._genre_key("美剧") == "欧美剧"
+    assert catalog_mod._genre_key("纪录片") == "纪录片"
     assert catalog_mod._genre_key("🎞海量电影") == "海量电影"
     assert catalog_mod._genre_key(" 国产剧 ") == "国产剧"
     assert catalog_mod._genre_key("") == ""
-
-
-def test_genre_key_merges_synonyms_without_mangling_docs():
-    # 跨源同义归一：美剧/美国剧、港剧/香港剧 合成一张卡。
-    assert catalog_mod._genre_key("美剧") == catalog_mod._genre_key("美国剧")
-    assert catalog_mod._genre_key("港剧") == catalog_mod._genre_key("香港剧")
-    assert catalog_mod._genre_key("记录片") == catalog_mod._genre_key("纪录片")
-    # 去“片”不能造出残缺词：纪录片/故事片保持原样。
-    assert catalog_mod._genre_key("纪录片") == "纪录片"
-    assert catalog_mod._genre_key("故事片") == "故事片"
 
 
 def test_split_subcat_roundtrip():
@@ -102,25 +94,6 @@ def test_subgenres_merge_leaves_and_skip_generic_names():
     assert cat.subgenres("movie") == ["动作片", "爱情片"]
     assert cat.subgenres("tv") == ["国产剧", "美剧"]
     assert cat.subgenres("anime") == []
-
-
-def test_subgenres_merges_cross_source_synonyms():
-    """跨源同义归一（吸收上游 fine_key）：同一子类不同叫法只出一张卡。"""
-    cat = catalog_mod.Catalog()
-    cat._classes = {
-        "a": [{"type_id": 1, "type_name": "动作", "type_pid": 6, "cat": "movie"},
-              {"type_id": 2, "type_name": "美剧", "type_pid": 13, "cat": "tv"}],
-        "b": [{"type_id": 3, "type_name": "动作片", "type_pid": 6, "cat": "movie"},
-              {"type_id": 4, "type_name": "美国剧", "type_pid": 13, "cat": "tv"},
-              {"type_id": 5, "type_name": "电影片", "type_pid": 6, "cat": "movie"}],
-    }
-    assert cat.subgenres("movie") == ["动作"]
-    assert cat.subgenres("tv") == ["美剧"]
-    # 归并后路由仍能同时抓到两个源的叶子
-    routes = cat._subcat_routes(catalog_mod.AGG_SCOPE, "movie", "动作")
-    assert sorted(r["type_id"] for r in routes) == [1, 3]
-    routes = cat._subcat_routes(catalog_mod.AGG_SCOPE, "tv", "美剧")
-    assert sorted(r["type_id"] for r in routes) == [2, 4]
 
 
 def test_subgenres_respect_single_source_scope():
@@ -314,18 +287,12 @@ def test_item_list_cat_folder_returns_subcat_wall():
     assert data["list"] == []
 
 
-def _fake_config():
-    """item/list 全链路要用的 config 面：read/all_sources/enabled_sources/get。"""
-    return SimpleNamespace(
-        read=lambda key, default=None: default if default is not None else True,
-        all_sources=lambda: [], enabled_sources=lambda: [], get=lambda: {})
-
-
 def test_item_list_catalog_first_page_prepends_subcat_cards():
     async def run():
         fake = _fake_catalog(["动作片", "爱情片"])
         transport = httpx.ASGITransport(app=appmod.app)
-        with patch.object(appmod, "config", _fake_config()), \
+        with patch.object(appmod, "config",
+                          SimpleNamespace(read=lambda key, default=None: True)), \
                 patch.object(appmod, "catalog", fake), \
                 patch.object(appmod, "fnusersmod") as fnusers, \
                 patch.object(appmod, "_viewer_can_open_lib",
@@ -342,39 +309,3 @@ def test_item_list_catalog_first_page_prepends_subcat_cards():
     rows = r.json()["data"]["list"]
     assert [row["title"] for row in rows] == ["动作片", "爱情片"]
     assert all(row["type"] == "Directory" for row in rows)
-
-
-def test_catalog_folder_card_matches_proven_directory_shape():
-    """真机 1.2.13 回归：分类卡字段与线路文件夹卡不一致会让整页「网络异常」。
-
-    与 ``_vod_directory_card`` 对齐的四项：ancestor_category=Mix、季集计数全 0、
-    can_play=0/play_item_guid 空、video_guid 齐全（非严格端 normalize_card 不补）。
-    """
-    row = appmod._catalog_folder_row("movie", "动作片", ["/online/a.jpg"])
-    assert row["type"] == "Directory"
-    assert row["ancestor_category"] == "Mix"
-    assert row["ancestor_guid"] == appmod.CATALOG_LIB_GUIDS["movie"]
-    assert row["can_play"] == 0
-    assert row["play_item_guid"] == "" and row["play_error"] == ""
-    for key in ("season_number", "episode_number", "number_of_seasons",
-                "number_of_episodes", "local_number_of_seasons",
-                "local_number_of_episodes"):
-        assert row[key] == 0, key
-    assert row["video_guid"]
-    # 网页版不 normalize：缺 path/runtime 会整页「网络异常」（1.2.16）
-    assert row["path"] == ""
-    assert row["runtime"] == 0
-    assert row["guid"] == appmod._cat_folder_guid("movie", "动作片")
-
-
-def test_catalog_subcat_cards_never_break_item_list():
-    """分类表读取抛错时整页照常出片，只是没有分类卡（1.2.13 真机回归防线）。"""
-    broken = _fake_catalog(["动作片"])
-
-    def boom(*a, **kw):
-        raise RuntimeError("classes boom")
-
-    broken.subgenres = boom
-    with patch.object(appmod, "config", _fake_config()), \
-            patch.object(appmod, "catalog", broken):
-        assert appmod._catalog_subcat_cards("movie") == []

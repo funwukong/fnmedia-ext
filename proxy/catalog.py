@@ -66,9 +66,8 @@ CLASS_REFRESH = 6 * 3600
 PAGE_TTL = 10 * 60
 ROUTE_STATE = Path(__file__).resolve().parent.parent / "state" / "catalog_routes.json"
 ROUTE_STATE_TTL = 6 * 3600
-# 密集缓冲快照路径：默认 state/catalog_dense.json；FNM_STATE_DIR 可重定向
-# （测试用临时目录隔离，绝不读写真实 state/）。_dense_path() 每次读 env，
-# 便于测试用 mock.patch.dict 覆盖。
+# 密集缓冲快照：冷启动后首窗直接命中，不用等跨源翻页。
+# 测试用临时目录隔离（FNM_STATE_DIR），绝不读写真实 state/。
 DENSE_STATE = Path(__file__).resolve().parent.parent / "state" / "catalog_dense.json"
 CATALOG_SCHEMA_VERSION = 3
 # 空页（多为慢源抖动超时）只短缓存，避免该页被长时间冻结
@@ -104,10 +103,11 @@ CATALOG_GUIDS = {
     "ai_comic": "6784f423ff4be5af4fe60cde6c8da303",
     "ted": "34883d4af44ca4a5539cb38827158294",
     "adult": "411515e17c85709cf1966697b7b2c58e",
+    # 与官方 1.2.19+ 保持一致：guid 漂移会让升级后旧库卡变成孤儿卡。
+    "ai_adult": "87fb57b7264f44867010a19fac71d9e4",
     "jp_adult": "1da6f6024e13cd963384ca32151a9a68",
     "domestic": "89fc9a5d4d3253ccab527b5808c8d8c4",
     "europe_adult": "92f724d4d361966cf617f201fec0e76d",
-    "ai_adult": "87fb57b7264f44867010a19fac71d9e4",
     "sports": "9b93ebd34f12099811bcb2e700825169",
     "live": "465e85f3a6cb1a4ce5d4e397de29384b",
     "kids": "cd91e59c8f342225b8741f18d70a26be",
@@ -163,11 +163,8 @@ _GENRE_ORDER = (
     "脱口秀", "访谈", "选秀", "国产", "大陆", "港台", "香港", "台湾",
     "美剧", "韩剧", "日剧", "泰剧", "海外", "欧美", "日本", "韩国", "短剧",
 )
-
-
-# 跨源细分类同义归并（保守）：不同资源站对同一子类叫法不同，不归一会在一级
-# 目录里碎成多张卡（动作 / 动作片、美剧 / 美国剧、港剧 / 香港剧 …）。只合并
-# 明确同义者，其余保留原名；展示名仍取源站原名，命中同义表时用规范名。
+# 同一子类在源站目录里碎成多张卡（动作 / 动作片、美剧 / 美国剧、港剧 / 香港剧 …）。
+# 只合并明确同义者，其余保留原名；展示名仍取源站原名，命中同义表时用规范名。
 _FINE_SYNONYMS = {
     "微短剧": "短剧", "网剧": "短剧",
     "国产电视剧": "国产剧", "内地剧": "国产剧", "大陆剧": "国产剧",
@@ -241,6 +238,14 @@ def is_uhd_title(title: str, remarks: str) -> bool:
 _SHORT_KW = ("短剧", "微短剧", "剧场", "短剧大全", "其他短剧", "爽文短剧")
 # P2 新增：AI漫剧（先于 _EXCLUDE_KW 判定，见 classify），海外剧（先于普通剧集判定）。
 _AI_COMIC_KW = ("AI漫剧", "AI动漫", "AI漫画", "动态漫画", "漫剧")
+# AI/成人短剧合并库：AI 成人短剧、AI 成人漫剧、成人短剧等统一进 🤖AI成人短剧。
+# 判定必须在 _AI_COMIC_KW 之前（否则「AI成人漫剧」会被「漫剧」抢进 AI 漫剧库），
+# 也必须在 _EXCLUDE_KW 之前（排除表里有裸词「AI」）。
+# 全小写 + n.lower() 匹配：源站分类名 AI/ai/Ai 混写、带空格都能命中。
+_AI_ADULT_KW = ("ai成人", "ai 成人", "ai短剧", "ai 短剧", "ai伦理", "ai 伦理",
+                "ai情色", "ai色情", "ai福利", "ai擦边",
+                "ai成人短剧", "ai成人漫剧", "ai成人动漫", "ai成人动画",
+                "成人短剧", "成人漫剧", "成人微短剧")
 # P2 追加：TED（现显示为“教育”）（大小写不敏感，用小写匹配，见 classify）。
 _TED_KW = ("ted", "ted演讲", "tedx", "ted-ed", "ted演讲")
 # cat-core 新增：体育 / 直播 / 少儿 / 戏曲 / 音乐（判定顺序见 classify）。
@@ -250,7 +255,11 @@ _SPORTS_KW = ("体育", "足球", "篮球", "赛事", "乒乓", "网球", "排�
               "羽毛球", "田径", "拳击", "格斗", "斯诺克", "高尔夫", "赛车", "运动")
 _LIVE_KW = ("直播", "现场直播", "电视直播")
 _KIDS_KW = ("少儿", "儿童", "儿歌", "幼儿", "亲子", "童话")
-_EDUCATION_KW = ("两性课堂", "采集教程", "科普学习", "教育学习")
+_EDUCATION_KW = ("两性课堂", "采集教程", "科普学习", "教育学习",
+                 # 库名同名词：资源站叶子分类就叫“教育”时，原来命中不到
+                 # 任何 _EDUCATION_KW，被 _ADULT_KW 的兜底轨吸进伦理片库，
+                 # 教育库建不出路由（真机：网页端教育库为空）。
+                 "教育", "教学", "培训", "公开课", "网课")
 _OPERA_KW = ("戏曲", "京剧", "越剧", "黄梅戏", "豫剧", "评剧", "昆曲",
              "秦腔", "川剧", "粤剧", "二人转", "沪剧", "淮剧")
 _MUSIC_KW = ("mv", "音乐", "演唱会", "音乐会", "音乐节", "音乐现场", "音综", "打歌")
@@ -268,15 +277,18 @@ _OVERSEAS_KW = ("海外剧", "美剧", "英剧", "韩剧", "日剧", "泰剧",
 # 遇它返回 None，靠 classify_source_class() 的成人段捞回。
 _ADULT_KW = ("福利", "伦理", "情色", "午夜", "写真", "里番", "成人",
              "理论", "三级", "两性", "擦边")
-# AI 成人 / AI 短剧（成人向）：单独收编为 ai_adult 福利分类，先于 _ADULT_KW
-# 判定（否则“AI成人”会被“成人”收进 adult 伦理片库）。仅命中 AI + 成人/短剧/
-# 擦边等成人词的类别归此，纯“AI漫剧/AI动漫”仍走 ai_comic。
-_AI_ADULT_KW = ("ai成人", "ai伦理", "ai短剧", "ai色情", "ai福利", "ai擦边")
 _JP_ADULT_KW = ("日本无码", "日本有码", "中字无码", "中字有码",
                 "JAV视频", "JAV视频中字", "JAV自拍", "有码字幕", "视频一区",
                 "视频二区", "视频三区", "视频四区", "留学生", "素人搭讪", "女优明星",
-                "日本AV", "中文字幕", "水果派解说")
-_EUROPE_ADULT_KW = ("欧美无码", "欧美性爱", "欧美情色", "欧美三级", "欧美AV", "欧美色情", "欧美成人")
+                "日本AV", "中文字幕", "水果派解说",
+                # 库名同名词：资源站叶子分类就叫“日韩成人”时，
+                # 原来只命中 _ADULT_KW 的“成人”，会被吸进伦理片库，
+                # 日韩成人库永远建不出路由（真机：网页端该库为空）。
+                "日韩成人", "日韩无码", "日韩有码", "日韩三级")
+_EUROPE_ADULT_KW = ("欧美无码", "欧美性爱", "欧美情色", "欧美三级", "欧美AV",
+                    "欧美色情", "欧美成人",
+                    # 同上：叶子分类名就叫“欧美专区”时须单独成库。
+                    "欧美专区", "欧美视频", "欧美三级专区")
 _DOMESTIC_KW = ("国产专区", "写真热舞", "抖阴视频", "国产视频", "美女写真", "国产伦理",
                 "国产偷拍", "国产户外", "国产探花", "国产自拍", "网友自拍", "酒店探花",
                 "国产传媒", "麻豆传媒", "精东影业", "葫芦影业", "91制片厂", "SA传媒",
@@ -284,7 +296,10 @@ _DOMESTIC_KW = ("国产专区", "写真热舞", "抖阴视频", "国产视频", 
                 "星空无限传媒", "果冻传媒", "渡边传媒", "爱神传媒", "爱豆传媒", "皇家华人",
                 "蜜桃传媒", "蜜桃影像传媒", "起点传媒", "香蕉传媒", "国产主播", "台湾swag",
                 "网红主播", "主播秀色", "主播视讯", "福利姬", "福利片", "国产精品",
-                "国产专题", "国产丝袜", "国产人妻", "国产系列")
+                "国产专题", "国产丝袜", "国产人妻", "国产系列",
+                # 库名同名词：“国产系列/国产成人”叶子分类须留在国产系列库，
+                # 不能被 _ADULT_KW 的“成人”抢走。
+                "国产成人", "国产专区系列")
 _BAN_CATEGORIES = frozenset({"乱伦原创", "乱伦系列", "兄妹姐弟", "公媳乱伦", "叔嫂乱伦",
     "国产乱伦", "家庭乱伦", "岳父岳母", "母子乱伦", "父女乱伦", "真实乱伦", "黑人专区",
     "特殊嗜好", "男同GAY", "SM重口", "同性恋", "国产SM", "鸡教练", "黑椒盖饭",
@@ -317,11 +332,19 @@ _NEUTRAL_KW = ("解说", "预告", "花絮", "资讯", "新闻", "体育", "赛�
 
 # 福利分类使用的内部 cat id（不进入 CATS，故永不进入跨源聚合的四个海量库）
 ADULT_CAT = "adult"
+AI_ADULT_CAT = "ai_adult"
 JP_ADULT_CAT = "jp_adult"
 DOMESTIC_CAT = "domestic"
 EUROPE_ADULT_CAT = "europe_adult"
-AI_ADULT_CAT = "ai_adult"
-WELFARE_CATS = (ADULT_CAT, JP_ADULT_CAT, DOMESTIC_CAT, EUROPE_ADULT_CAT, AI_ADULT_CAT)
+WELFARE_CATS = (ADULT_CAT, AI_ADULT_CAT, JP_ADULT_CAT, DOMESTIC_CAT,
+                EUROPE_ADULT_CAT)
+
+# 只有这些库注入二级分类目录（见 `_catalog_subcat_cards`）：
+# 海量电影 / 海量剧集 / 直播 / 伦理片 / 国产系列 / 日韩成人 / 欧美专区。
+# 其余库（动漫、综艺、纪录片、4K、短剧、海外、AI漫剧/成人短剧、体育、
+# 少儿、戏曲、音乐）一律不设二级目录。
+SUBCAT_CATS = frozenset(("movie", "tv", "live", ADULT_CAT, DOMESTIC_CAT,
+                         JP_ADULT_CAT, EUROPE_ADULT_CAT))
 
 try:
     import features
@@ -360,14 +383,15 @@ def is_redline(*texts: str) -> bool:
 def catalog_title(cat: str) -> str:
     if cat == ADULT_CAT:
         return "🔞伦理片"
+    if cat == AI_ADULT_CAT:
+        # 与官方 1.2.19+ 同名，避免同 guid 在客户端出现改名后的重复卡。
+        return "🤖AI成人短剧"
     if cat == JP_ADULT_CAT:
         return "🔞日韩成人"
     if cat == DOMESTIC_CAT:
         return "🔞国产系列"
     if cat == EUROPE_ADULT_CAT:
         return "🔞欧美专区"
-    if cat == AI_ADULT_CAT:
-        return "🤖AI成人短剧"
     for c, title, _ in CATALOG_CATEGORIES:
         if c == cat:
             return title
@@ -387,6 +411,10 @@ def classify(name: str) -> str | None:
     n = (name or "").strip()
     nl = n.lower()
     if not n:
+        return None
+    # 成人向 AI/短剧：既不能进 AI 漫剧库，也不能进普通短剧库；
+    # 是否收录由 classify_source_class 的福利段（独立开关）决定。
+    if any(k in nl for k in _AI_ADULT_KW):
         return None
     # P2：AI漫剧先于脏类排除判定——“漫剧 / AI”曾在 _EXCLUDE_KW 里，
     # 现在是正式分类，不再当噪音丢掉。
@@ -462,18 +490,9 @@ def classify_source_class(name: str, adult_allowed: bool) -> str | None:
     # 把“伦理片”判进电影库、“短剧”规则会把“擦边短剧”判进短剧库，导致
     # _ADULT_KW 的第二段永远看不到它们。福利开关开时先认成人词，再走
     # 常规分类；开关关时本段不生效，常规路由与改前完全一致。
-    if _welfare_on():
-        _nl = n.lower()  # AI 词大小写变体统一匹配
-        if any(k in _nl for k in _AI_ADULT_KW):
-            return AI_ADULT_CAT
-        if any(k in n for k in _JP_ADULT_KW):
-            return JP_ADULT_CAT
-        if any(k in n for k in _EUROPE_ADULT_KW):
-            return EUROPE_ADULT_CAT
-        if any(k in n for k in _DOMESTIC_KW) and "写真热舞" not in n:
-            return DOMESTIC_CAT
-        if any(k in n for k in _ADULT_KW):
-            return ADULT_CAT
+    hit = welfare_cat_hit(n)
+    if hit:
+        return hit
     if _welfare_on() and any(k in n for k in _EDUCATION_KW):
         return "ted"
     cat = classify(n)
@@ -489,6 +508,55 @@ def classify_source_class(name: str, adult_allowed: bool) -> str | None:
     return None
 
 
+def welfare_cat_hit(name: str) -> str | None:
+    """分类名**显式**命中的福利库（关键词命中，不含“未归类兜底进 adult”）。
+
+    供父类继承判定区分「子类自己明确属于某福利库」与「只是兜底被塞进
+    adult」——后者应继承父类（AI成人短剧 的「都市」子类不能落进伦理片库）。
+    """
+    n = (name or "").strip()
+    # 黑名单/红线优先于一切福利关键词：父类继承会绕过
+    # classify_source_class() 顶部的前置判定，这里必须重复拦截。
+    if not n or not _welfare_on() or is_redline(n) or n in _BAN_CATEGORIES:
+        return None
+    nl = n.lower()
+    if any(k in nl for k in _AI_ADULT_KW):
+        return AI_ADULT_CAT
+    if any(k in n for k in _JP_ADULT_KW):
+        return JP_ADULT_CAT
+    if any(k in n for k in _EUROPE_ADULT_KW):
+        return EUROPE_ADULT_CAT
+    if any(k in n for k in _DOMESTIC_KW) and "写真热舞" not in n:
+        return DOMESTIC_CAT
+    if any(k in n for k in _ADULT_KW):
+        return ADULT_CAT
+    return None
+
+
+def resolve_leaf_cat(name: str, pid: str, parent_cat: dict,
+                     adult_allowed: bool) -> str | None:
+    """叶子分类最终归属：自身命中优先，其次继承父类（福利/短剧）。
+
+    资源站常把关系统做成一级父类（AI成人短剧 / 伦理片 / 国产系列 / 短剧），
+    子类名是「都市/逆袭/精选」这类中性词。只按子类名判定会让整个库 0 路由。
+    父类已判进福利库时，未归类的子类继承父类；已命中更具体分类的子类保持。
+    """
+    n = (name or "").strip()
+    # 红线/黑名单类目不得因父类继承复活（乱伦/SM/男同等）。
+    if not n or is_redline(n) or n in _BAN_CATEGORIES:
+        return None
+    parent = parent_cat.get(pid)
+    hit = welfare_cat_hit(name)
+    if hit:
+        return hit
+    if parent in WELFARE_CATS and _welfare_on():
+        return parent
+    cat = classify_source_class(name, adult_allowed)
+    if (cat is None or cat == "tv") and parent_cat.get(pid) == "shortdrama":
+        cat = "shortdrama"
+    return cat
+
+
 async def _fetch_class_list(client: httpx.AsyncClient, source: dict) -> list[dict]:
     base = source["api"].split("/at/json")[0].split("?")[0]
     r = await client.get(base, params={"ac": "list"},
@@ -501,7 +569,7 @@ async def _fetch_class_list(client: httpx.AsyncClient, source: dict) -> list[dic
 
 # 非苹果 CMS 协议的源：分类表深翻只认 http(s) 的 CMS 接口，spider://、
 # drpy://、catvod:// 等其它协议源一律不参与。
-_NON_CMS_KINDS = {"t4", "spider", "drpy", "catvod", "xsrc"}
+_NON_CMS_KINDS = {"t4", "spider", "drpy", "catvod", "xsrc", "idj"}
 
 
 def _is_non_cms_source(source: dict) -> bool:
@@ -559,19 +627,28 @@ def revalidate_route_classes(classes: dict, source_by_id) -> tuple[int, int]:
                 continue
             name = str(cl.get("type_name") or "")
             saved = cl.get("cat")
+            # 黑名单/红线优先：父类继承落盘后，不能因“原判是福利库”就保留。
+            if not name or is_redline(name) or name in _BAN_CATEGORIES:
+                dropped += 1
+                continue
             if saved == "shortdrama":
                 kept.append(cl)
                 continue
             try:
-                want = classify_source_class(name, allowed)
+                # 父类信息不落盘：叶子名本身没有福利关键词时（如 AI成人短剧
+                # 下的「都市」），显式命中为空，此时保留盘上原判，否则重启后
+                # 会被兜底逻辑改写/丢弃，福利库再次变空。
+                want = welfare_cat_hit(name)
+                if want is None and saved in WELFARE_CATS:
+                    kept.append(cl)
+                    continue
+                if want is None:
+                    want = classify_source_class(name, allowed)
             except Exception:  # noqa: BLE001
                 _log.debug("revalidate: classify failed: %r", name, exc_info=True)
                 kept.append(cl)
                 continue
             if want is None:
-                if not name or is_redline(name) or name in _BAN_CATEGORIES:
-                    dropped += 1
-                    continue
                 kept.append(cl)
                 continue
             if want != saved:
@@ -602,6 +679,8 @@ class Catalog:
         self._dense: dict[str, list[dict]] = {}
         self._scanned_page: dict[str, int] = {}
         self._dense_count: dict[str, int] = {}
+        # "scope:cat" -> get_window 单飞锁（见 get_window 的 _window_lock）
+        self._window_locks: dict[str, asyncio.Lock] = {}
         # (sid, cat) -> [备用叶子 route...]（首选分类探测失败时 rescue 得到）
         self._fallbacks: dict[tuple[str, str], list[dict]] = {}
         # 内存工人 3：单源独立库交错 merged 缓存。
@@ -619,7 +698,7 @@ class Catalog:
         # (scope, cat, 子类归一化名) -> 该子类在源站的实际页数（首次翻页后回填，
         # 供 total() 给出可滚动的真实上界；未回填前按 MAX_PAGES 兜底）。
         self._subcat_pc: dict[tuple[str, str, str], int] = {}
-        # 快照加载必须在全部缓冲字典初始化之后。
+        # 快照回填必须在 _dense/_dense_count/_seen_guids/_scanned_page 初始化之后。
         self._load_dense()
 
     # 移植上游 v0.2.54（缓存管理）：清空海量库分类路由/分页/聚合缓冲
@@ -637,6 +716,7 @@ class Catalog:
             self._dense.clear()
             self._scanned_page.clear()
             self._dense_count.clear()
+            self._window_locks.clear()
             self._fallbacks.clear()
             self._subcat_pc.clear()
             self._standalone_cache.clear()
@@ -1054,9 +1134,7 @@ class Catalog:
                 tid = x.get("type_id")
                 pid = str(x.get("type_pid") or "0")
                 name = str(x.get("type_name") or "")
-                cat = classify_source_class(name, adult_allowed)
-                if (cat is None or cat == "tv") and parent_cat.get(pid) == "shortdrama":
-                    cat = "shortdrama"
+                cat = resolve_leaf_cat(name, pid, parent_cat, adult_allowed)
                 if tid is None or cat is None:
                     continue
                 is_leaf = pid != "0" or str(tid) not in pids_with_child
@@ -1096,6 +1174,10 @@ class Catalog:
 
     def status(self) -> dict[str, Any]:
         with self._lock:
+            cats = list(CATALOG_CATEGORIES)
+            if _welfare_on():
+                cats.extend((cat, catalog_title(cat), catalog_mdb(cat))
+                            for cat in WELFARE_CATS)
             return {
                 "updated_at": int(self._updated),
                 "categories": {
@@ -1109,8 +1191,21 @@ class Catalog:
                         "pagecount": min(int((self._routes.get(
                             self._scope_key(AGG_SCOPE, cat)) or [{}])[0]
                             .get("pagecount") or 0), MAX_PAGES),
-                    } for cat, _, _ in CATALOG_CATEGORIES},
+                    } for cat, _, _ in dict.fromkeys(cats)},
             }
+
+    def state_matches(self, sources: list[dict]) -> bool:
+        """内存路由是否已按 ``sources`` 当前配置建立（配置/福利开关签名一致）。
+
+        供管理页在“开关切换撞上一次并发刷新”时判断是否需要补跑。
+        """
+        try:
+            sig = self._route_signature(sources)
+        except Exception:  # noqa: BLE001
+            _log.debug("state_matches signature failed", exc_info=True)
+            return False
+        with self._lock:
+            return self._route_state_signature == sig
 
     def _uhd_fallback_routes(self, scope: str) -> list[dict]:
         """4K 回退路由：源没有“4K”分类名时，借电影分类的路由翻页，
@@ -1143,8 +1238,6 @@ class Catalog:
                         continue
                     seen.add(gk)
                     counts[gk] = counts.get(gk, 0) + 1
-                    # 展示名一律用源站原名（动作片/美剧保留源站叫法），
-                    # 同义表只用于归并键，不改用户看到的卡名。
                     names.setdefault(gk, name)
         # 只保留“像子类”的名字：2~6 字，且不是大类自身的名字/别名。
         skip = {_genre_key(catalog_title(base)), _genre_key(base)} | _GENERIC_GENRES
@@ -1245,20 +1338,16 @@ class Catalog:
             return MAX_PAGES
         with self._lock:
             routes = self._routes.get(self._scope_key(scope, cat)) or []
-            uhd_fallback = False
             if not routes and cat == "uhd":
                 routes = self._routes.get(self._scope_key(scope, "movie")) or []
-                uhd_fallback = True
             if not routes:
                 return 0
             pc = int(routes[0].get("pagecount") or 0)
-            if uhd_fallback:
-                # 4K 是借电影页过滤的派生库：真 4K 在整库里很稀疏，逐页翻到
-                # movie 的 pagecount（常见 250）会长时间拉爆，网页版打开即
-                # 超时断连（HTTP 000 →「网络异常」）。只在电影前几页里捞 4K，
-                # 封顶 30 页；首屏 22 条足够，用户滚动时已入 dense 的可复用，
-                # 不重复请求。有 uhd 专用路由的站仍按真实 pagecount。
-                pc = min(pc, 30)
+            # 部分源 ac=detail 返回了 list 但缺 pagecount（0）：探测已证明
+            # 该分类有内容，按未知页数给 MAX_PAGES 上界（与子类/单源未探测
+            # 叶子同策略），避免 total()=0 被前端当成空库而一直“建库中”。
+            if pc <= 0:
+                return MAX_PAGES
             return min(pc, MAX_PAGES)
 
     def dense_count(self, cat: str, scope: str = AGG_SCOPE) -> int:
@@ -1375,7 +1464,7 @@ class Catalog:
             added += 1
         return added
 
-    # -------------------------------------------------- 密集缓冲快照
+    # -------------------------------------------------- dense 快照
     def _dense_path_obj(self) -> Path:
         env = os.environ.get("FNM_STATE_DIR")
         if env:
@@ -1386,7 +1475,7 @@ class Catalog:
         return str(self._dense_path_obj())
 
     def _save_dense(self) -> None:
-        """密集缓冲快照（每类前44条）：冷重启首窗秒回，不必等跨源翻页。"""
+        """密集缓冲快照（每类前 44 条）：冷重启首窗秒回，不必等跨源翻页。"""
         try:
             with self._lock:
                 snap = {k: v[:44] for k, v in list(self._dense.items())[:80] if v}
@@ -1474,17 +1563,35 @@ class Catalog:
 
     async def get_window(self, cat: str, offset: int, limit: int,
                          scope: str = AGG_SCOPE) -> list[dict]:
-        """按“去重后的全局偏移”取一窗 brief，自动顺序跨 CMS 页，密集无重复。"""
+        """按“去重后的全局偏移”取一窗 brief，自动顺序跨 CMS 页，密集无重复。
+
+        调用方可能用 wait_for/shield 加等待上限：超时取消后同一 (scope, cat)
+        的下一次请求必须能接着翻，而不是把游标/空页计数半途改坏。
+        """
         offset = max(0, int(offset))
         limit = max(1, min(int(limit), 100))
         sk = self._scope_key(scope, cat)
         generation = self._cache_generation
-        dense = self._dense.setdefault(sk, [])
+        # 注意：不要在这里 setdefault 建键——reset() 之后会把 _dense 清空，
+        # 这里新建的空键会让 reset 语义（_dense == {}）失效。
+        dense = self._dense.get(sk) or []
         if len(dense) < offset + limit:
-            await self._extend_dense(scope, cat, offset + limit)
+            # 同一 (scope, cat) 单飞：网页端超时后继续刷新、TV/App 同时进库
+            # 时，不要让两个协程同时写 _dense/_scanned_page/_seen_guids。
+            async with self._window_lock(sk):
+                cur = self._dense.get(sk) or []
+                if len(cur) < offset + limit:
+                    await self._extend_dense(scope, cat, offset + limit)
+            dense = self._dense.get(sk) or []
         if generation != self._cache_generation:
             return []
         return dense[offset:offset + limit]
+
+    def _window_lock(self, sk: str) -> asyncio.Lock:
+        lock = self._window_locks.get(sk)
+        if lock is None:
+            lock = self._window_locks[sk] = asyncio.Lock()
+        return lock
 
     async def get_page(self, cat: str, page: int, scope: str = AGG_SCOPE) -> list[dict]:
         """取某作用域某大类第 page 页（1 起）的可播放 brief 列表（已入库）。"""

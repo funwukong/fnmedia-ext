@@ -128,8 +128,8 @@ _MUSIC_WORDS = ("mv", "音乐", "演唱会", "音乐会", "音乐节", "音乐�
 # app.CATALOG_LIB_GUIDS 的键一致（tests 会断言两者一致）。
 _KNOWN_CATALOG_CATS = frozenset((
     "movie", "tv", "anime", "variety", "documentary", "uhd",
-    "shortdrama", "overseas", "ai_comic", "ted", "adult", "jp_adult", "domestic", "europe_adult",
-    "ai_adult",
+    "shortdrama", "overseas", "ai_comic", "ted", "adult", "ai_adult",
+    "jp_adult", "domestic", "europe_adult",
     "sports", "live", "kids", "opera", "music"))
 
 
@@ -204,11 +204,15 @@ def brief_lib_keys(brief: dict) -> set[str]:
     # intentionally does not infer welfare categories.
     try:
         import catalog as _catalog
+        # AI 词表是全小写（AI/ai 混写都要认），必须在 lower() 后的文本上匹配；
+        # 其余中文词表保持原样匹配（JAV 等含大写字母，不能 lower）。
+        _tl = type_name.lower()
         explicit_welfare = bool(
-            any(k in type_name for k in (_catalog._ADULT_KW
-                                         + _catalog._JP_ADULT_KW
-                                         + _catalog._DOMESTIC_KW
-                                         + _catalog._EUROPE_ADULT_KW)))
+            any(k in _tl for k in _catalog._AI_ADULT_KW)
+            or any(k in type_name for k in (_catalog._ADULT_KW
+                                            + _catalog._JP_ADULT_KW
+                                            + _catalog._DOMESTIC_KW
+                                            + _catalog._EUROPE_ADULT_KW)))
     except Exception:
         explicit_welfare = False
     normal_type_cats = {"movie", "tv", "anime", "variety", "documentary",
@@ -216,13 +220,13 @@ def brief_lib_keys(brief: dict) -> set[str]:
                        "shortdrama", "overseas", "ai_comic", "ted"}
     if (not explicit_welfare and explicit_type_cat in normal_type_cats
             and route_cat in {
-            "adult", "jp_adult", "domestic", "europe_adult", "ai_adult"}):
+            "adult", "ai_adult", "jp_adult", "domestic", "europe_adult"}):
         route_cat = explicit_type_cat
 
     cat = brief.get("catalog_cat") or ""
     if (not explicit_welfare and explicit_type_cat in normal_type_cats
             and cat in {
-            "adult", "jp_adult", "domestic", "europe_adult", "ai_adult"}):
+            "adult", "ai_adult", "jp_adult", "domestic", "europe_adult"}):
         cat = explicit_type_cat
     scope = brief.get("catalog_scope") or ""
     source = brief.get("catalog_source") or ""

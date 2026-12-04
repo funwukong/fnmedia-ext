@@ -55,10 +55,8 @@ def parse_user_agent(ua: str | None) -> Client:
     s = (ua or "").strip()
     low = s.lower()
 
-    # 1) TV/盒子：com.trim.tv 是 Android TV 可靠标识；FnTV/com.fn.tv 与 tvOS
-    # 是 Apple TV 标识，必须先于 Alamofire/iOS 判定，否则整库 JSON 模型不匹配。
-    if ("com.trim.tv" in low or "trim.tv" in low or "com.fn.tv" in low
-            or "tvos" in low or low.startswith("fntv/")):
+    # 1) TV/盒子：com.trim.tv 是最可靠标识；历史代码也匹配裸 "trim.tv"。
+    if "com.trim.tv" in low or "trim.tv" in low:
         return Client(TV, s, is_tv=True, strict_card=True)
 
     # 2) iOS：bundle 标识最可靠；再退到系统/网络栈线索。
@@ -90,13 +88,12 @@ def parse_user_agent(ua: str | None) -> Client:
 # --------------------------------------------------------------- 出口规整
 
 # TV(Flutter) 列表模型真实接受的本地库卡片字段集合（白名单）。
-# 多余字段（如 genres/poster_width/poster_height 等）或取值形态不符，
+# 多余字段（如 can_play/genres/poster_width/poster_height 等）或取值形态不符，
 # 都可能导致整页 fromJson 失败。任何来源的列表卡片（榜单/海量/独立库/搜索）
 # 在 TV 端都统一过这一层，杜绝“某个出口漏规整 → TV 无法播放”。
 TV_CARD_KEEP = (
     "guid", "video_guid", "lan", "imdb_id", "trim_id", "tv_title",
     "parent_guid", "parent_title", "title", "type", "poster",
-    "posters", "backdrops",
     "is_favorite", "watched", "watched_ts", "vote_average", "media_stream",
     "release_date", "season_number", "episode_number", "air_date",
     "number_of_seasons", "number_of_episodes",
@@ -105,8 +102,6 @@ TV_CARD_KEEP = (
     "ts", "duration", "single_child_guid", "file_name", "path", "runtime",
     # TV 选集/Episode 节点额外需要的身份字段
     "media_guid", "audio_guid", "subtitle_guid", "is_watched", "logos",
-    # 可播放判定必需：缺失会导致 TV/盒子把二级线路卡当不可播、整页“加载失败”
-    "can_play", "play_item_guid", "play_error",
 )
 
 
@@ -155,10 +150,6 @@ def normalize_card(row: dict, client: Client) -> dict:
     # 列表模型必需的身份/占位键缺失时补齐，不依赖每个构造器自觉。
     out.setdefault("path", "")
     out.setdefault("runtime", 0)
-    # 播放三要素补默认值：TV 严格模型需 can_play/play_item_guid/play_error 形态合法
-    out.setdefault("play_error", "")
-    if "can_play" not in out:
-        out["can_play"] = 1 if out.get("play_item_guid") else None
     if not out.get("video_guid") and out.get("guid"):
         from store import video_guid as _vg
         out["video_guid"] = _vg(out["guid"])

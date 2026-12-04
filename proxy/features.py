@@ -30,6 +30,7 @@ from __future__ import annotations
 # >>> PRIVATE:FEATURE_FLAGS
 DDUO = True
 ADULT = True
+IDJ = True
 # drpyS JS 爬虫运行时（Node 跑 TVBox type=3 的 drpy2 .js 站点）
 DRPY = True
 # <<< PRIVATE:FEATURE_FLAGS
@@ -39,4 +40,4 @@ REDLINE = True
 
 
 def names() -> tuple[str, ...]:
-    return ("DDUO", "ADULT", "DRPY")
+    return ("DDUO", "ADULT", "DRPY", "IDJ")

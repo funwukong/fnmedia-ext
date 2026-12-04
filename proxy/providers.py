@@ -148,7 +148,8 @@ if features.DRPY:
                 DEFAULT_SOURCES.append(_d)
     except Exception:
         pass
-
+    # idj1 插件源（kind="idj"）：由 config.sources 合并进入此列表。
+    # 不在这里直接读取 registry，避免与资源站列表产生双轨状态。
 # <<< PRIVATE:DRPY
 # 源质量默认权重（越高越优先；未列出取 0）。基于国内直连可达性、直链率与片源质量
 # 的经验初值，用户可在管理页「片源质量」整体覆盖（存 config.source_priority）。
@@ -232,6 +233,8 @@ class Episode:
     # drpyS JS 爬虫：播放前由 Node sidecar 的 playerContent 解析（公开构建恒 False）
     drpy: bool = False
     # <<< PRIVATE:DRPY
+    # idj1 插件：播放前由 Node sidecar 的 idj 宿主解析真实流
+    idj: bool = False
 
 
 @dataclass
@@ -479,6 +482,8 @@ async def search_source(client: httpx.AsyncClient, source: dict,
         if _health_on and _health is not None:
             _health.record(source.get("id", ""), True, time.monotonic() - _t0)
         return out
+    if source.get("kind") == "idj":
+        return await idj_search_source(client, source, keyword)
     params = {"ac": "detail", "wd": keyword}
     try:
         r = await client.get(source["api"], params=params,
@@ -647,6 +652,21 @@ async def probe_source(api: str, keyword: str = "庆余年",
     """探测一个苹果CMS资源站是否可用。
     返回 {ok,status,elapsed_ms,count,sample,error}。"""
     api = (api or "").strip()
+    if source and source.get("kind") == "idj":
+        t0 = time.monotonic()
+        try:
+            rows = await asyncio.wait_for(
+                asyncio.shield(idj_search_source(None, source, "a")),
+                timeout=timeout)
+            return {"ok": True, "status": 200,
+                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                    "count": len(rows),
+                    "sample": rows[0].title[:20] if rows else "",
+                    "error": ""}
+        except Exception as exc:
+            return {"ok": False, "status": 0,
+                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                    "count": 0, "sample": "", "error": str(exc)[:120]}
     if source and source.get("kind") == "t4":
         import t4 as _t4mod
         async with httpx.AsyncClient(trust_env=False) as client:
@@ -908,7 +928,7 @@ def _source_kind_of(src: dict) -> str:
     恒为空 → T4 源全部掉进 CMS 分支用空 api 探测，判死误删。
     """
     k = str(src.get("kind") or "").strip().lower()
-    if k in ("t4", "catvod", "drpy", "spider", "dduo"):
+    if k in ("t4", "catvod", "drpy", "spider", "dduo", "idj"):
         return k
     if src.get("spider_src"):
         return "spider"
@@ -1125,6 +1145,187 @@ async def drpy_search_source(client, source: dict,
 # <<< PRIVATE:DRPY
 
 
+# ---------------- idj1 插件源（Node sidecar 宿主） ----------------
+def _idj_map_item(source: dict, row: dict) -> "OnlineTitle | None":
+    if not isinstance(row, dict):
+        return None
+    vid = str(row.get("id") or row.get("vod_id") or "").strip()
+    title = str(row.get("title") or row.get("vod_name") or "").strip()
+    if not vid or not title:
+        return None
+    locator = {"kind": "idj", "source_id": source.get("id", ""),
+               "source_name": source.get("name", ""), "vod_id": vid,
+               "content_key": vid, "loaded_at": 0}
+    placeholder = Episode(
+        title=title, url=vid, direct=False, idj=True,
+        play_from=source.get("id", "idj"),
+        episode_key=_idj_ep_key(source, "", vid, 0))
+    return OnlineTitle(
+        provider=source.get("id", "idj"), vod_id=vid, title=title,
+        type_name=str(row.get("type_name") or source.get("type") or "短剧"),
+        year=str(row.get("year") or row.get("vod_year") or ""),
+        area=str(row.get("area") or "").strip(), updated="",
+        remarks=str(row.get("remarks") or "").strip(),
+        score=str(row.get("score") or ""),
+        poster=str(row.get("cover") or row.get("vod_pic") or ""),
+        overview=str(row.get("overview") or row.get("desc") or "").strip(),
+        actor="", director="", sources={"播放": [placeholder]}, locator=locator)
+
+
+def _idj_map_detail(source: dict, row: dict,
+                    fallback_id: str = "") -> "OnlineTitle | None":
+    if not isinstance(row, dict):
+        return None
+    vid = str(row.get("id") or row.get("vod_id") or "").strip()
+    if not vid and fallback_id:
+        row = dict(row, id=fallback_id)
+    title = _idj_map_item(source, row)
+    if title is None:
+        return None
+    lines = {}
+    for i, line in enumerate(row.get("lines") or []):
+        if not isinstance(line, dict):
+            continue
+        name = str(line.get("name") or f"线路{i + 1}").strip() or f"线路{i + 1}"
+        eps = []
+        for j, ep in enumerate(line.get("episodes") or []):
+            if not isinstance(ep, dict):
+                continue
+            eid = str(ep.get("id") or "").strip()
+            if not eid:
+                continue
+            eps.append(Episode(
+                title=str(ep.get("name") or f"第{len(eps) + 1}集").strip(),
+                url=eid, direct=True, idj=True,
+                play_from=source.get("id", "idj"),
+                episode_key=_idj_ep_key(source, name, eid, j)))
+        if eps:
+            label = name
+            n = 2
+            while label in lines:
+                label = f"{name} ({n})"
+                n += 1
+            lines[label] = eps
+    if lines:
+        title.sources = lines
+    title.locator["loaded_at"] = 1
+    return title
+
+
+def _idj_ep_key(source: dict, line: str, eid: str, idx: int) -> str:
+    import hashlib as _hl
+    return _hl.md5((str(source.get("id", "")) + "|" + line + "|" + eid).encode()).hexdigest()[:16] + f"|{idx}"
+
+
+@dataclass
+class _IdjHomeCacheEntry:
+    titles: list["OnlineTitle"]
+    built_at: float
+    fut: object = None
+
+
+_IDJ_HOME_CACHE_TTL = 60.0
+_idj_home_cache: dict[str, _IdjHomeCacheEntry] = {}
+
+
+def _idj_home_cache_key(source: dict) -> str:
+    return str(source.get("id") or source.get("api") or "")
+
+
+async def _idj_home_fetch(source: dict) -> list[OnlineTitle]:
+    import idj as _idjmod
+    fut = asyncio.ensure_future(asyncio.to_thread(_idjmod.home, source))
+    res = await asyncio.wait_for(asyncio.shield(fut), timeout=12)
+    rows = (res.get("items") or []) if isinstance(res, dict) else (res or [])
+    return [t for row in rows for t in [_idj_map_item(source, row)] if t and t.title]
+
+
+def _idj_home_start(source: dict) -> "asyncio.Future":
+    """Start one fetch task, register it as in-flight and cache the result."""
+    key = _idj_home_cache_key(source)
+
+    async def _run():
+        try:
+            titles = await _idj_home_fetch(source)
+        except Exception:
+            _log.debug("idj_home fetch failed: source=%s", key, exc_info=True)
+            titles = []
+        _idj_home_cache[key] = _IdjHomeCacheEntry(titles, time.monotonic(),
+                                                  fut=None)
+        return titles
+
+    fut = asyncio.ensure_future(_run())
+    _idj_home_cache[key] = _IdjHomeCacheEntry([], time.monotonic(), fut=fut)
+    return fut
+
+
+def _idj_home_pending(source: dict) -> "asyncio.Future":
+    """Return the in-flight fetch for this source, starting one if needed."""
+    entry = _idj_home_cache.get(_idj_home_cache_key(source))
+    if entry is not None and entry.fut is not None and not entry.fut.done():
+        return entry.fut
+    return _idj_home_start(source)
+
+
+async def idj_home_warm(source: dict) -> None:
+    """Warm the standalone idj library cache in the background (item A)."""
+    entry = _idj_home_cache.get(_idj_home_cache_key(source))
+    if (entry is not None and not entry.titles and entry.fut is None
+            and time.monotonic() - entry.built_at < 10.0):
+        # 刚失败过：10s 内不再重复点火，避免库列表刷新把 sidecar 打爆。
+        return
+    _idj_home_pending(source)
+
+
+async def idj_home_titles(source: dict, limit: int = 200) -> list[OnlineTitle]:
+    """60s cache + single-flight, never hitting the sidecar queue twice (item G)."""
+    key = _idj_home_cache_key(source)
+    entry = _idj_home_cache.get(key)
+    if (entry is not None and entry.titles
+            and time.monotonic() - entry.built_at < _IDJ_HOME_CACHE_TTL):
+        return entry.titles[:limit]
+    fut = _idj_home_pending(source)
+    try:
+        titles = await asyncio.wait_for(asyncio.shield(fut), timeout=12)
+    except Exception:
+        _log.debug("idj_home_titles failed: source=%s", key, exc_info=True)
+        return []
+    return list(titles)[:limit]
+
+
+async def idj_home_quick(source: dict, limit: int = 200,
+                         wait: float = 6.0) -> list[OnlineTitle]:
+    """Bounded wait for list/detail views: on timeout return cache and let the
+    fetch keep running in the background, so the client never waits 12s and
+    reports a network error."""
+    key = _idj_home_cache_key(source)
+    entry = _idj_home_cache.get(key)
+    if (entry is not None and entry.titles
+            and time.monotonic() - entry.built_at < _IDJ_HOME_CACHE_TTL):
+        return entry.titles[:limit]
+    fut = _idj_home_pending(source)
+    try:
+        titles = await asyncio.wait_for(asyncio.shield(fut), timeout=wait)
+    except Exception:
+        _log.debug("idj_home_quick timed out: source=%s wait=%.1f", key, wait)
+        cached = _idj_home_cache.get(key)
+        return list(cached.titles)[:limit] if cached and cached.titles else []
+    return list(titles)[:limit]
+
+
+async def idj_search_source(client, source: dict, keyword: str) -> list[OnlineTitle]:
+    import idj as _idjmod
+    try:
+        fut = asyncio.to_thread(_idjmod.search, source, keyword, 1)
+        res = await asyncio.wait_for(asyncio.shield(fut), timeout=12)
+    except Exception:
+        _log.debug("idj_search_source failed: source=%s", source.get("id"),
+                   exc_info=True)
+        return []
+    rows = (res.get("items") or []) if isinstance(res, dict) else (res or [])
+    return [t for row in rows for t in [_idj_map_item(source, row)] if t and t.title]
+
+
 
 
 
@@ -1281,4 +1482,6 @@ async def _dispatch_search(client, source, keyword):
     if features.DDUO and source.get("xsrc"):
         return await dduo_search_source(client, source, keyword)
     # <<< PRIVATE:DDUO
+    if source.get("kind") == "idj":
+        return await idj_search_source(client, source, keyword)
     return await search_source(client, source, keyword)

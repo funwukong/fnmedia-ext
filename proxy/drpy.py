@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import os
+import sys
 import subprocess
 import threading
 from pathlib import Path
@@ -98,9 +99,16 @@ class Sidecar:
             self.stop()  # 引擎开关变了：重启 sidecar
         cmd = [_node(), "--import", "./register.mjs", "sidecar.mjs"]
         env = {**os.environ, "DRPY_ENGINE": engine}
+        env.setdefault("NODE_OPTIONS", "")
+        env.setdefault("PYTHONUTF8", "1")
+        if sys.platform == "win32":
+            # Node writes UTF-8, but Windows pipes default to the ANSI codepage.
+            env["PYTHONUTF8"] = "1"
+            env["NODEIOENCODING"] = "utf8"
         self._proc = subprocess.Popen(
             cmd, cwd=_ASSET, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, bufsize=1, env=env)
+            stderr=subprocess.PIPE, text=True, bufsize=1, env=env,
+            encoding="utf-8", errors="replace")
         self._engine = engine
         # stderr 不再 DEVNULL：排空线程只留最后 20 行，崩溃时可查，写满也不阻塞。
         self._stderr_tail = sidecar_io.StderrTail(self._proc.stderr).start()
