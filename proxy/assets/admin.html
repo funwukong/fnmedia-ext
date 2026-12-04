@@ -1897,10 +1897,19 @@ function catKeyOf(title){
 }
 function libCardHtml(L,ic){
   const grp={standalone:"独立源库",xlib:"小雅",hgdj:"红果短剧"}[L.group]||"";
-  const sub=L.group==="t4"?(L.count+" 个源"):L.group==="hot"?(L.count+" 条"):(L.count?("路由 "+L.count):(grp||"建库中…"));
+  let sub;
+  if(L.group==="t4")sub=L.count+" 个源";
+  else if(L.group==="hot")sub=L.count+" 条";
+  else if(L.count)sub="路由 "+L.count;
+  else if(L.building)sub="建库中…";
+  else if(L.group==="catalog")sub="暂无可用分类";
+  else sub=grp||"未启用";
+  const tip=(L.group==="catalog"&&!L.count&&!L.building)
+    ?"当前启用的资源站没有该类目；开启福利库并添加含该类目的源后会自动建库"
+    :"";
   return `<div class="lib" data-g="${L.guid}"><div class="ic">${ic}</div>
     <div style="flex:1;min-width:0"><div class="t">${esc(L.title)}${L.hidden?" <span class=\"muted sm\">已隐藏</span>":""}</div>
-      <div class="c">${sub}</div>
+      <div class="c"${tip?` title="${esc(tip)}"`:""}>${sub}</div>
       <div style="display:flex;gap:4px;margin-top:4px;flex-wrap:wrap">
         <button class="btn sm" onclick="moveLib('${esc(L.key)}',-1)" title="上移">↑</button>
         <button class="btn sm" onclick="moveLib('${esc(L.key)}',1)" title="下移">↓</button>

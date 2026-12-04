@@ -867,7 +867,12 @@ def _virtual_lib_list() -> list[dict]:
                     "title": title, "kind": "catalog",
                     "group": "catalog",
                     "enabled": available and (catalogmod._welfare_on() if is_welfare else catalog_enabled()),
-                    "count": catalog.total(cat) if available else 0})
+                    "count": catalog.total(cat) if available else 0,
+                    # 建库中只在路由重建真正进行时显示；扫描完成后仍无路由
+                    # 说明当前启用的资源站没有该类目，前端要显示“暂无可用分类”
+                    # 而不是永远转圈的“建库中…”。
+                    "building": bool(getattr(catalog, "_refreshing", False)),
+                    "scanned": bool(getattr(catalog, "_updated", 0))})
     for s in standalone_sources_active():
         out.append({"guid": standalone_lib_guid(s["id"]),
                     "key": vlibsmod.make_key(vlibsmod.K_STANDALONE, s["id"]),

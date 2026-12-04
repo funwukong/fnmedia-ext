@@ -98,7 +98,8 @@ CATALOG_GUIDS = {
     "ai_comic": "6784f423ff4be5af4fe60cde6c8da303",
     "ted": "34883d4af44ca4a5539cb38827158294",
     "adult": "411515e17c85709cf1966697b7b2c58e",
-    "ai_adult": "4990241919c24774c776e4b5b1ef8cc4",
+    # 与官方 1.2.19+ 保持一致：guid 漂移会让升级后旧库卡变成孤儿卡。
+    "ai_adult": "87fb57b7264f44867010a19fac71d9e4",
     "jp_adult": "1da6f6024e13cd963384ca32151a9a68",
     "domestic": "89fc9a5d4d3253ccab527b5808c8d8c4",
     "europe_adult": "92f724d4d361966cf617f201fec0e76d",
@@ -211,11 +212,14 @@ def is_uhd_title(title: str, remarks: str) -> bool:
 _SHORT_KW = ("短剧", "微短剧", "剧场", "短剧大全", "其他短剧", "爽文短剧")
 # P2 新增：AI漫剧（先于 _EXCLUDE_KW 判定，见 classify），海外剧（先于普通剧集判定）。
 _AI_COMIC_KW = ("AI漫剧", "AI动漫", "AI漫画", "动态漫画", "漫剧")
-# AI/成人短剧合并库：AI 成人短剧、AI 成人漫剧、成人短剧等统一进 🔞🤖AI成人短剧。
+# AI/成人短剧合并库：AI 成人短剧、AI 成人漫剧、成人短剧等统一进 🤖AI成人短剧。
 # 判定必须在 _AI_COMIC_KW 之前（否则「AI成人漫剧」会被「漫剧」抢进 AI 漫剧库），
 # 也必须在 _EXCLUDE_KW 之前（排除表里有裸词「AI」）。
-_AI_ADULT_KW = ("AI成人", "AI擦边短剧", "AI伦理短剧", "AI情色短剧",
-                "AI色情短剧", "成人短剧", "成人漫剧", "成人微短剧")
+# 全小写 + n.lower() 匹配：源站分类名 AI/ai/Ai 混写、带空格都能命中。
+_AI_ADULT_KW = ("ai成人", "ai 成人", "ai短剧", "ai 短剧", "ai伦理", "ai 伦理",
+                "ai情色", "ai色情", "ai福利", "ai擦边",
+                "ai成人短剧", "ai成人漫剧", "ai成人动漫", "ai成人动画",
+                "成人短剧", "成人漫剧", "成人微短剧")
 # P2 追加：TED（现显示为“教育”）（大小写不敏感，用小写匹配，见 classify）。
 _TED_KW = ("ted", "ted演讲", "tedx", "ted-ed", "ted演讲")
 # cat-core 新增：体育 / 直播 / 少儿 / 戏曲 / 音乐（判定顺序见 classify）。
@@ -347,7 +351,8 @@ def catalog_title(cat: str) -> str:
     if cat == ADULT_CAT:
         return "🔞伦理片"
     if cat == AI_ADULT_CAT:
-        return "🔞🤖AI成人短剧"
+        # 与官方 1.2.19+ 同名，避免同 guid 在客户端出现改名后的重复卡。
+        return "🤖AI成人短剧"
     if cat == JP_ADULT_CAT:
         return "🔞日韩成人"
     if cat == DOMESTIC_CAT:
@@ -376,7 +381,7 @@ def classify(name: str) -> str | None:
         return None
     # 成人向 AI/短剧：既不能进 AI 漫剧库，也不能进普通短剧库；
     # 是否收录由 classify_source_class 的福利段（独立开关）决定。
-    if any(k in n for k in _AI_ADULT_KW):
+    if any(k in nl for k in _AI_ADULT_KW):
         return None
     # P2：AI漫剧先于脏类排除判定——“漫剧 / AI”曾在 _EXCLUDE_KW 里，
     # 现在是正式分类，不再当噪音丢掉。
@@ -452,17 +457,9 @@ def classify_source_class(name: str, adult_allowed: bool) -> str | None:
     # 把“伦理片”判进电影库、“短剧”规则会把“擦边短剧”判进短剧库，导致
     # _ADULT_KW 的第二段永远看不到它们。福利开关开时先认成人词，再走
     # 常规分类；开关关时本段不生效，常规路由与改前完全一致。
-    if _welfare_on():
-        if any(k in n for k in _AI_ADULT_KW):
-            return AI_ADULT_CAT
-        if any(k in n for k in _JP_ADULT_KW):
-            return JP_ADULT_CAT
-        if any(k in n for k in _EUROPE_ADULT_KW):
-            return EUROPE_ADULT_CAT
-        if any(k in n for k in _DOMESTIC_KW) and "写真热舞" not in n:
-            return DOMESTIC_CAT
-        if any(k in n for k in _ADULT_KW):
-            return ADULT_CAT
+    hit = welfare_cat_hit(n)
+    if hit:
+        return hit
     if _welfare_on() and any(k in n for k in _EDUCATION_KW):
         return "ted"
     cat = classify(n)
@@ -476,6 +473,49 @@ def classify_source_class(name: str, adult_allowed: bool) -> str | None:
     if adult_allowed:
         return ADULT_CAT
     return None
+
+
+def welfare_cat_hit(name: str) -> str | None:
+    """分类名**显式**命中的福利库（关键词命中，不含“未归类兜底进 adult”）。
+
+    供父类继承判定区分「子类自己明确属于某福利库」与「只是兜底被塞进
+    adult」——后者应继承父类（AI成人短剧 的「都市」子类不能落进伦理片库）。
+    """
+    n = (name or "").strip()
+    if not n or not _welfare_on():
+        return None
+    nl = n.lower()
+    if any(k in nl for k in _AI_ADULT_KW):
+        return AI_ADULT_CAT
+    if any(k in n for k in _JP_ADULT_KW):
+        return JP_ADULT_CAT
+    if any(k in n for k in _EUROPE_ADULT_KW):
+        return EUROPE_ADULT_CAT
+    if any(k in n for k in _DOMESTIC_KW) and "写真热舞" not in n:
+        return DOMESTIC_CAT
+    if any(k in n for k in _ADULT_KW):
+        return ADULT_CAT
+    return None
+
+
+def resolve_leaf_cat(name: str, pid: str, parent_cat: dict,
+                     adult_allowed: bool) -> str | None:
+    """叶子分类最终归属：自身命中优先，其次继承父类（福利/短剧）。
+
+    资源站常把关系统做成一级父类（AI成人短剧 / 伦理片 / 国产系列 / 短剧），
+    子类名是「都市/逆袭/精选」这类中性词。只按子类名判定会让整个库 0 路由。
+    父类已判进福利库时，未归类的子类继承父类；已命中更具体分类的子类保持。
+    """
+    parent = parent_cat.get(pid)
+    hit = welfare_cat_hit(name)
+    if hit:
+        return hit
+    if parent in WELFARE_CATS and _welfare_on():
+        return parent
+    cat = classify_source_class(name, adult_allowed)
+    if (cat is None or cat == "tv") and parent_cat.get(pid) == "shortdrama":
+        cat = "shortdrama"
+    return cat
 
 
 async def _fetch_class_list(client: httpx.AsyncClient, source: dict) -> list[dict]:
@@ -552,7 +592,15 @@ def revalidate_route_classes(classes: dict, source_by_id) -> tuple[int, int]:
                 kept.append(cl)
                 continue
             try:
-                want = classify_source_class(name, allowed)
+                # 父类信息不落盘：叶子名本身没有福利关键词时（如 AI成人短剧
+                # 下的「都市」），显式命中为空，此时保留盘上原判，否则重启后
+                # 会被兜底逻辑改写/丢弃，福利库再次变空。
+                want = welfare_cat_hit(name)
+                if want is None and saved in WELFARE_CATS:
+                    kept.append(cl)
+                    continue
+                if want is None:
+                    want = classify_source_class(name, allowed)
             except Exception:  # noqa: BLE001
                 _log.debug("revalidate: classify failed: %r", name, exc_info=True)
                 kept.append(cl)
@@ -1038,9 +1086,7 @@ class Catalog:
                 tid = x.get("type_id")
                 pid = str(x.get("type_pid") or "0")
                 name = str(x.get("type_name") or "")
-                cat = classify_source_class(name, adult_allowed)
-                if (cat is None or cat == "tv") and parent_cat.get(pid) == "shortdrama":
-                    cat = "shortdrama"
+                cat = resolve_leaf_cat(name, pid, parent_cat, adult_allowed)
                 if tid is None or cat is None:
                     continue
                 is_leaf = pid != "0" or str(tid) not in pids_with_child
@@ -1231,7 +1277,13 @@ class Catalog:
                 routes = self._routes.get(self._scope_key(scope, "movie")) or []
             if not routes:
                 return 0
-            return min(int(routes[0].get("pagecount") or 0), MAX_PAGES)
+            pc = int(routes[0].get("pagecount") or 0)
+            # 部分源 ac=detail 返回了 list 但缺 pagecount（0）：探测已证明
+            # 该分类有内容，按未知页数给 MAX_PAGES 上界（与子类/单源未探测
+            # 叶子同策略），避免 total()=0 被前端当成空库而一直“建库中”。
+            if pc <= 0:
+                return MAX_PAGES
+            return min(pc, MAX_PAGES)
 
     def dense_count(self, cat: str, scope: str = AGG_SCOPE) -> int:
         """已实际找到并去重的条目数（密集列表长度）。"""
