@@ -140,6 +140,34 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["play_item_guid"], "")
         self.assertEqual(data["ancestor_category"], "Mix")
 
+    def test_folder_detail_falls_back_to_catalog_brief(self):
+        """冷片（store/chart 均无）但 catalog 分类页有 brief：详情回目录骨架，
+        不再返回 None 导致 Web 弹「文件夹不存在」。"""
+        folder_guid = appmod._line_folder_guid("og")
+        cb = {"guid": "og", "title": "舞向巅峰", "year": "2026",
+              "poster": "https://img.test/p.jpg"}
+        with patch.object(appmod.store, "get_title_by_guid", return_value=None), \
+                patch.object(appmod.chart_cache, "get_guid", return_value=None), \
+                patch.object(appmod.catalog, "find_brief_by_guid",
+                             return_value=cb):
+            response = appmod._vod_folder_detail(folder_guid,
+                                                 clientmod.Client(kind="web"))
+        self.assertIsNotNone(response)
+        data = json.loads(response.body)["data"]
+        self.assertEqual(data["guid"], folder_guid)
+        self.assertEqual(data["type"], "Directory")
+        self.assertEqual(data["can_play"], 0)
+
+    def test_folder_detail_returns_none_when_all_sources_miss(self):
+        folder_guid = appmod._line_folder_guid("og")
+        with patch.object(appmod.store, "get_title_by_guid", return_value=None), \
+                patch.object(appmod.chart_cache, "get_guid", return_value=None), \
+                patch.object(appmod.catalog, "find_brief_by_guid",
+                             return_value=None):
+            self.assertIsNone(
+                appmod._vod_folder_detail(folder_guid,
+                                          clientmod.Client(kind="web")))
+
     async def test_tv_folder_keeps_tv_model_and_episode_count(self):
         b = brief(tv=True)
         with patch.object(appmod, "_pansou_available", return_value=True), \

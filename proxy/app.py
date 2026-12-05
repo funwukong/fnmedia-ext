@@ -4084,9 +4084,16 @@ def _vod_folder_detail(guid: str, client) -> JSONResponse | None:
         row = inj.detail_item(brief)
     else:
         item = chart_cache.get_guid(og)
-        if not item:
-            return None
-        row = chart_card(item)
+        if item:
+            row = chart_card(item)
+        else:
+            # 三级回退：catalog 分类页的 brief（零网络）。修复「文件夹不存在」：
+            # 冷片绑定未完成且不是榜单片时，旧逻辑直接返回 None，详情落到
+            # 官方后端被判 guid 不存在，Web 端弹「文件夹不存在/可能被删除」。
+            cb = catalog.find_brief_by_guid(og)
+            if cb is None:
+                return None
+            row = inj.detail_item(dict(cb, guid=og))
     row["guid"] = _line_folder_guid(og)
     row = _vod_directory_card(row)
     return JSONResponse({"code": 0, "msg": "", "data":

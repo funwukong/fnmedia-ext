@@ -111,7 +111,7 @@ class BuildWorkflowTagTests(unittest.TestCase):
             proc = subprocess.run(
                 [sys.executable, "tools/check_tag_version.py",
                  "--tag", tag],
-                cwd=REPO, capture_output=True, text=True, timeout=60)
+                cwd=REPO, capture_output=True, text=True, timeout=60, encoding="utf-8")
             if want_ok:
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertIn("OK", proc.stdout)
@@ -127,9 +127,10 @@ class BuildWorkflowTagTests(unittest.TestCase):
         # 返回 0 并打印 SKIP，不依赖 workflow 的 if 兜底。
         env = dict(os.environ)
         env.pop("GITHUB_REF_NAME", None)
+        env["PYTHONIOENCODING"] = "utf-8"
         proc = subprocess.run(
             [sys.executable, "tools/check_tag_version.py"],
-            cwd=REPO, capture_output=True, text=True, timeout=60, env=env)
+            cwd=REPO, capture_output=True, text=True, timeout=60, env=env, encoding="utf-8")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("SKIP", proc.stdout)
 
@@ -141,13 +142,14 @@ class BuildWorkflowTagTests(unittest.TestCase):
             encoding="utf-8").splitlines()[0].strip()
         env = dict(os.environ)
         env.pop("GITHUB_REF_NAME", None)
+        env["PYTHONIOENCODING"] = "utf-8"
         for tag in ("v1.2-fpk", "v1.2.3", "not-a-tag",
                     "v9.9.9-fpk", f"v{version}-beta"):
             proc = subprocess.run(
                 [sys.executable, "tools/check_tag_version.py",
                  "--tag", tag],
                 cwd=REPO, capture_output=True, text=True, timeout=60,
-                env=env)
+                env=env, encoding="utf-8")
             self.assertNotEqual(proc.returncode, 0,
                                 f"{tag}: {proc.stdout}")
             self.assertIn("FAIL", proc.stdout, tag)

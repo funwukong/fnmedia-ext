@@ -29,7 +29,19 @@ from pathlib import Path
 _TAG_RE = re.compile(r"^v(\d+\.\d+\.\d+)-fpk$")
 
 
+def _force_utf8_stdout() -> None:
+    """Windows GBK 控制台/管道下 print 中文会 UnicodeEncodeError（GBK 无对应
+    字形），subprocess text=True 的读取线程随之崩掉。强制 UTF-8 输出，
+    不改任何校验逻辑。"""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _force_utf8_stdout()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag", default=None,
                         help="待校验的 tag；缺省时读环境变量 GITHUB_REF_NAME")
