@@ -1670,8 +1670,10 @@ function diagnoseDevice(dv){
     else if(stage==="detail"||stage==="browse"){cause="条目尚未解析出片源或已失效";fix="稍后重试，或用顶部搜索同名资源。";}
     else{cause="资源不存在（404）";fix="刷新或换源。";}
   }else if(st===502||st===504){
-    cause=stage==="seg"?"分片上游抓取失败/超时":"插件向上游或资源站取数失败（502/504）";
-    fix="资源站临时抖动，通常会自动重试；若反复出现请切换线路/源。";
+    cause=stage==="seg"?"分片上游抓取失败/超时"
+        :stage==="hls"?"上游媒体清单抓取失败（源站临时不可达/超时/防盗链）"
+        :"插件向上游或资源站取数失败（502/504）";
+    fix="多为资源站临时抖动，通常自动重试即可恢复；反复出现请切换线路或换源。";
   }else if(st===503){cause="暂无可播片源";fix="该条目暂未匹配到可播资源，稍后再试或搜索同名。";}
   else if(st===500){cause="服务端处理错误（500）";fix="请连同下方诊断信息反馈，多为某个异常响应头/数据形态，会持续完善兼容。";severity="err";}
   else if(origin==="upstream"&&st>=400){cause=`飞牛官方后端返回 ${st}`;fix="非插件注入路径，检查官方服务/网络。";}
@@ -1710,7 +1712,7 @@ async function copyDiagnosis(){
       const f=diagnoseDevice(dv);
       if(f){lines.push("归因: "+f.cause);lines.push("建议: "+f.fix);}
       (dv.events||[]).slice(0,12).reverse().forEach(e=>{
-        lines.push(`  ${e.status} [${e.origin}] ${STAGE_NAME[e.stage]||e.stage} ${e.p.replace(/[&<>]/g,"")} ${e.note||""}`);
+        lines.push(`  ${e.status} [${e.origin}] ${STAGE_NAME[e.stage]||e.stage} ${e.p.replace(/</g,"&lt;").replace(/>/g,"&gt;")} ${e.note||""}`);
       });
     });
     const text=lines.join("\n");

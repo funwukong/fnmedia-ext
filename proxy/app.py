@@ -1792,6 +1792,13 @@ def _live_record(request: Request, status: int, path: str) -> None:
             note = {403: "源站鉴权拒绝", 404: "无此片源/线路",
                     500: "服务端错误", 502: "上游抓取失败",
                     503: "暂无可播片源", 504: "上游超时"}.get(status, "请求失败")
+            if status in (502, 504):
+                try:
+                    fnerr = resp.headers.get("X-Fnmedia-Error") or ""
+                except Exception:
+                    fnerr = ""
+                if fnerr:
+                    note = f"{note}（{fnerr}）"
         livemod.record(request.headers.get("user-agent", ""), ip,
                        request.method, path, _diagnostic_query(request), status,
                        origin, title=title, stage=stage, note=note)
