@@ -223,6 +223,26 @@ class IdjMappingTests(unittest.TestCase):
         self.assertIsNone(providers._idj_map_item({"id": "x", "name": "n"},
                                                   {"id": "1", "title": ""}))
 
+    def test_store_preserves_idj_resolver_flag(self):
+        src = {"id": "idj-abc", "name": "测试", "type": "video"}
+        row = {"id": "1", "title": "大剧",
+               "lines": [{"name": "正片", "episodes": [
+                   {"id": "e1", "name": "第1集"}]}]}
+        title = providers._idj_map_detail(src, row)
+        self.assertIsNotNone(title)
+        st = storemod.Store()
+        guid = st.remember_titles([title])[0]["guid"]
+
+        target = st.resolve_episode(guid, "正片", 0)
+        self.assertTrue(target["idj"])
+        self.assertEqual(target["url"], "e1")
+        self.assertEqual(target["play_from"], "idj-abc")
+
+        ep_guid = st.episode_guid_at(guid, 0)
+        ep_target = st.get_episode_target(ep_guid, "正片")
+        self.assertTrue(ep_target["idj"])
+        self.assertEqual(ep_target["play_from"], "idj-abc")
+
 
 class IdjPlaybackTests(unittest.IsolatedAsyncioTestCase):
     async def test_playback_mode_detects_idj(self):
@@ -274,6 +294,31 @@ class IdjPlaybackTests(unittest.IsolatedAsyncioTestCase):
             ok = await _resolve_idj(picked)
         self.assertFalse(ok)
         self.assertTrue(picked["idj"])  # 不置 False（未完成解析）
+        self.assertTrue(picked["resolve_error"])
+        self.assertEqual(picked["resolve_error_code"], "idj_proxy_unsupported")
+
+    async def test_resolve_idj_empty_result_sets_hard_error(self):
+        from play_proxy import _resolve_idj
+        picked = {"url": "e1", "play_from": "idj-abc", "idj": True}
+        src = {"id": "idj-abc", "name": "测试", "kind": "idj"}
+        with patch("play_proxy._idj_source_for", return_value=src), \
+             patch("idj.play", return_value={"streams": []}):
+            ok = await _resolve_idj(picked)
+        self.assertFalse(ok)
+        self.assertTrue(picked["resolve_error"])
+        self.assertEqual(picked["resolve_error_code"], "idj_empty_result")
+
+    async def test_resolve_idj_exception_sets_hard_error(self):
+        from play_proxy import _resolve_idj
+        picked = {"url": "e1", "play_from": "idj-abc", "idj": True}
+        src = {"id": "idj-abc", "name": "测试", "kind": "idj"}
+        with patch("play_proxy._idj_source_for", return_value=src), \
+             patch("idj.play", side_effect=RuntimeError("upstream failed")):
+            ok = await _resolve_idj(picked)
+        self.assertFalse(ok)
+        self.assertTrue(picked["resolve_error"])
+        self.assertEqual(picked["resolve_error_code"], "idj_play_exception")
+        self.assertIn("upstream failed", picked["resolve_error_msg"])
 
 
 class IdjSearchTests(unittest.IsolatedAsyncioTestCase):

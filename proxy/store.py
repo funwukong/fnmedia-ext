@@ -663,6 +663,7 @@ class Store:
                                     "resolve": bool(e.get("resolve")),
                                     "redirect": bool(e.get("redirect")),
                                     "xsrc": bool(e.get("xsrc") or e.get("dduo")),
+                                    "idj": bool(e.get("idj")),
                                     "play_from": e.get("play_from", "")}
             if drop:
                 self._ep_index.pop(eg, None)
@@ -749,6 +750,7 @@ class Store:
             "resolve": one.get("resolve", False),
             "redirect": one.get("redirect", False),
             "xsrc": one.get("xsrc", False),
+            "idj": bool(one.get("idj")),
             # >>> PRIVATE:CATVOD
             "catvod": bool(one.get("catvod")),
             # <<< PRIVATE:CATVOD
@@ -1208,6 +1210,8 @@ class Store:
                         return {"online_guid": g, "url": e["url"],
                                 "headers": e.get("headers", {}), "line": ln,
                                 "index": i, "total": len(dirs),
+                                "idj": bool(e.get("idj")),
+                                "play_from": e.get("play_from", ""),
                                 "ep_title": e["title"], "title": brief.get("title", "")}
         return None
 
@@ -1259,6 +1263,7 @@ class Store:
                 "resolve": bool(ep.get("resolve")),
                 "redirect": bool(ep.get("redirect")),
                 "xsrc": bool(ep.get("xsrc") or ep.get("dduo")),
+                "idj": bool(ep.get("idj")),
                 # >>> PRIVATE:CATVOD
                 "catvod": bool(ep.get("catvod")),
                 # <<< PRIVATE:CATVOD

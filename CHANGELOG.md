@@ -2,6 +2,31 @@
 
 本文件记录 fnmedia-ext（飞牛影视在线扩展）每个版本的更新内容，最新版本在最前。
 
+## v1.2.31 — 修复 AI成人短剧 / idj 插件播放一直转圈
+
+### 根因与修复
+
+- **`idj` 标志在播放索引中丢失（根因）**：idj 详情集虽带 `idj=True`，但
+  `store._index_brief()` / `_ep_resolve()` / `resolve_episode()` /
+  `resolve_episode_guid()` 均未把该字段带入播放 target，插件集 ID 被当普通
+  媒体 URL 抓取（现场表现为 `main.m3u8 502 上游抓取失败`）。四处索引/解析
+  路径全部补齐 `idj` 与 `play_from`。
+- **解析失败静默吞错**：`_resolve_idj()` 失败只 `return False`，调用方
+  `_resolve_if_needed()` 忽略返回值，目标保留 `idj=True` 被按慢源返回占位
+  HLS → 无限转圈。现在失败写入结构化 `resolve_error(_code/_msg)`：
+  `idj_episode_missing / idj_source_missing / idj_empty_result /
+  idj_invalid_url / idj_no_usable_stream / idj_proxy_unsupported /
+  idj_play_exception`；`_resolve_if_needed()` 检查返回值，失败提前终止，
+  HLS 主链命中 `resolve_error` 直接 502，不再占位循环。
+- **sidecar 全线路被过滤时返回明确错误**：`idj_host.mjs` 原来把全部依赖
+  `hlsKey/segmentDecrypt/drm/rewriteHosts` 的流静默过滤成 `null`；现在抛
+  `E_PROXY_UNSUPPORTED`，由 Python 层转成可读错误。
+
+### 测试
+
+- 新增 `store` 保留 idj 标志、空播放结果、插件异常、代理能力不支持四组回归。
+- idj 专项 26 passed；HLS/播放核心 80 passed；全量 1671 passed / 0 failed / 3 skipped。
+
 ## v1.2.30 — 二级库目录（二级分类卡）整体下线
 
 ### 变更

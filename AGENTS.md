@@ -16,7 +16,7 @@
 | 项 | 值 |
 |---|---|
 | 包名 | `fnmedia-ext` |
-| 依赖 | `fastapi==0.162.2` / `uvicorn==0.54.0` / `httpx==0.28.1` / `wasmtime==49.0.0` |
+| 依赖 | `fastapi==0.162.2` / `uvicorn==0.54.0` / `httpx==0.28.1`（`wasmtime` 仅完整版网盘/DDUO 特性） |
 | Python | 声明 `>=3.11`；CI 用 3.12；本机开发是 3.13（见 §12 坑位） |
 | 安装依赖 | `install_dep_apps = trim.media` |
 | 管理页 | `/v/online-admin` |
@@ -26,8 +26,8 @@
 | 路径 | 作用 |
 |---|---|
 | `proxy/` | 全部运行时 Python（FastAPI 应用、路由、上游客户端、缓存） |
-| `proxy/assets/drpy/` | Node sidecar 运行时：drpy2/drpy3 引擎、`loader.mjs`、`sidecar.mjs`、`idj_host.mjs` |
-| `proxy/assets/drpy/idj/` | idj1 插件运行时数据：`sub/plugins.json` + `<key>.js` |
+| `proxy/assets/drpy/` | Node sidecar 运行时（完整版）：drpy2/drpy3 引擎、`loader.mjs`、`sidecar.mjs`、`idj_host.mjs`（公开构建剥离） |
+| `proxy/assets/drpy/idj/` | idj1 插件运行时数据（完整版）：`sub/plugins.json` + `<key>.js`（公开构建剥离） |
 | `proxy/assets/admin.html` | 单文件管理页（含全部内联 JS） |
 | `tests/` | pytest 套件，169 个文件，约 1650 用例 |
 | `packaging/fpk/` | FPK 骨架：`manifest.in`、`fpkpack.py`、`build.sh`、图标、`cmd/*` 生命周期脚本 |

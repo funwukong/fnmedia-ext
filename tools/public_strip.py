@@ -575,6 +575,10 @@ def main(root: str) -> int:
     # 2) 残留扫描：仅检查运行时代码与资源，测试/工具说明不参与私有资产判定。
     leaks = []
     _SCAN_SKIP = {"CHANGELOG.md", ".gitignore"}
+    # AGENTS.md 是仓库级工程说明（完整版视角），公开树里保留给接手者，
+    # 但其中会如实记录完整版模块路径（assets/drpy 等）与 wasmtime 依赖，
+    # 属于文档描述而非运行时泄漏，豁免残留扫描。
+    _SCAN_SKIP.add("AGENTS.md")
     # updater.py 合法引用 assets/{spiders,catvod,drpy} 路径——仅用于
     # 热替换时备份/保留用户自导入数据，并非内置私有构件；豁免其路径名误报。
     _SCAN_SKIP_REL = {
